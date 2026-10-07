@@ -187,8 +187,18 @@ public class ConversationServiceImpl implements ConversationService {
             throw new BizException(HttpStatus.BAD_REQUEST.value(), messageType + " 类型的 content 要是 JSON 对象");
         }
         Document doc = messageWriter.append(conversationId, "USER", userId, messageType, content, "FINAL");
-        // 不再直接 submit 线程池：入队由 cue_task 管串行与重启不丢（spec §4）
-        taskQueue.enqueue(conversation.getLong("agentId"), userId, conversationId, doc.getLong("seq"));
+        long seq = doc.getLong("seq");
+        try {
+            // 不再直接 submit 线程池：入队由 cue_task 管串行与重启不丢（spec §4）
+            taskQueue.enqueue(conversation.getLong("agentId"), userId, conversationId, seq);
+        }
+        catch (RuntimeException ex) {
+            // Mongo 已经落了这条 USER 消息，MySQL 却没接住对应的任务：这条消息永远不会有回复。
+            // 异常照旧往上抛（客户端拿到 500，不能假装成功），但必须把定位那一行的两个键打进日志——
+            // 没有它，事后连"丢的是哪一条"都查不出来（两个存储之间没有事务，这是既有形状，见 Task 13/16 的补偿讨论）。
+            log.error("入队失败，消息已写进 Mongo 但没有回复任务 conversationId={} seq={}", conversationId, seq, ex);
+            throw ex;
+        }
         return toMessageVO(doc);
     }
 

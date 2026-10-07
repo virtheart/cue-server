@@ -14,10 +14,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -26,7 +28,7 @@ import static org.mockito.Mockito.when;
  *
  * <p>要钉的是"runner 抛异常也必须收尾"：漏了收尾，那一行会永远停在 RUNNING，
  * 而 uk_agent_running 会让这个 Agent 之后每一条任务都领不走——整个 Agent 卡死。
- * 这条比"成功时标 SUCCEEDED"重要得多，所以两条都写。
+ * 这条比"成功时标 SUCCEEDED"重要得多，所以两条都写；抛的是 {@code Error} 时同样收尾（并且原样抛出去）。
  *
  * <p>poll() 用同步执行（测试里直接验调用顺序），真实并发在 runner 那一侧。
  *
@@ -85,6 +87,10 @@ class TaskPollerTest {
         poller.poll();
 
         verify(runner, never()).run(any());
+        // 一轮只领一条：claim 在这条里被调一次，也只该被调一次（写成 while 一次领干，下一条测试的 times(1) 先红）。
+        // 空手那一轮要安静得像没有发生过：没有候选、该 Agent 正忙、被别人抢先都是正常排队，一行日志都不该有
+        verify(queue, times(1)).claim();
+        assertThat(logs.list).isEmpty();
     }
 
     @Test
@@ -95,6 +101,10 @@ class TaskPollerTest {
 
         verify(runner).run(org.mockito.ArgumentMatchers.argThat(t -> t.getId().equals(7L)));
         verify(queue).succeed(7L);
+        // 领到一条就收工：这一轮只许 claim 一次——stub 备的那条 null 就是给 while 写法准备的陷阱，
+        // 一次领干会调用两次并在这里红。成功路径同样不许说话：轮询器在裸跑输出里应当是沉默的
+        verify(queue, times(1)).claim();
+        assertThat(logs.list).isEmpty();
     }
 
     @Test
@@ -111,6 +121,33 @@ class TaskPollerTest {
             assertThat(event.getLevel().levelStr).isEqualTo("WARN");
             assertThat(event.getFormattedMessage()).contains("id=7");
             assertThat(event.getThrowableProxy().getClassName()).isEqualTo(IllegalStateException.class.getName());
+        });
+    }
+
+    /**
+     * Error 也要收尾，而且不能被吞掉。
+     *
+     * <p>生产路径上 runAndSettle 跑在 executor 的 Future 里，没有人 get() 那个 Future：只接 RuntimeException 时，
+     * 从 provider 装配层穿出来的 {@code NoClassDefFoundError} 会连一行日志都不留，状态停在 RUNNING，
+     * {@code uk_agent_running} 从此把这个 Agent 的每条任务卡住（这类 Error 的真实形态记在
+     * {@code K8sClusterRegisterTest} 的类注释里）。Task 14 的回收器还不存在，所以收尾必须在这里做。
+     *
+     * <p>抛出的是同一个 Error：装配坏了不能被伪装成"这条任务失败了"，那条日志只是不留孤儿行的副产品。
+     */
+    @Test
+    void runner抛Error时同样收尾并把Error原样抛出去() {
+        when(queue.claim()).thenReturn(task(7L), (AgentTask) null);
+        doThrow(new NoClassDefFoundError("io/agentscope/core/Model")).when(runner).run(any());
+
+        assertThatThrownBy(() -> poller.poll()).isInstanceOf(NoClassDefFoundError.class);
+
+        verify(queue).fail(org.mockito.ArgumentMatchers.eq(7L),
+            org.mockito.ArgumentMatchers.contains("NoClassDefFoundError"));
+        verify(queue, never()).succeed(any());
+        assertThat(logs.list).singleElement().satisfies(event -> {
+            assertThat(event.getLevel().levelStr).isEqualTo("ERROR");
+            assertThat(event.getFormattedMessage()).contains("id=7");
+            assertThat(event.getThrowableProxy().getClassName()).isEqualTo(NoClassDefFoundError.class.getName());
         });
     }
 

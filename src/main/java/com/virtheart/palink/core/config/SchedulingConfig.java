@@ -12,6 +12,9 @@ import org.springframework.scheduling.annotation.EnableScheduling;
  *
  * <p>Boot 默认的调度器只有 1 个线程，两条 {@code @Scheduled} 会互相饿死（回收器一次 K8s 调用要占着线程几秒），
  * 所以 {@code application.yaml} 里设了 {@code spring.task.scheduling.pool.size}。
+ * 轮询节奏那两个键（{@code palink.sandbox.poll-initial-delay-ms} / {@code poll-interval-ms}）也写在 yaml 的
+ * {@code palink.sandbox} 段里，但**不是** {@code SandboxProperties} 的字段——只有 {@code @Scheduled} 的占位符读它们，
+ * 键名两边对不对由 {@code TaskPollerSchedulingTest} 钉住（占位符带默认值，写错不会报错，只会退回"5 秒后真的开跑"）。
  */
 @Configuration
 @EnableScheduling

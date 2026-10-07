@@ -22,6 +22,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <pre>
  * mvn -B test -Dtest=AvatarBackfillTest -Dpalink.backfill.avatar=true
  * </pre>
+ * 这里的领取轮询是刻意停掉的（见类上那条 {@code poll-initial-delay-ms=86400000}）：本类补的是<b>真实用户</b>
+ * 的头像，上下文里的轮询器却会顺带把真实用户的 QUEUED 任务领走、烧掉真实的模型调用，而这件事在本类输出里看不见。
  *
  * <p>为什么用测试类而不写个启动开关：这件事一辈子只跑一次（迁移之前建的那批账号），
  * 放进主代码就多一段永远冷着的分支、多一个能被误开的属性。放在测试目录里，
@@ -38,7 +40,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>最后那条断言是这把工具唯一的"干完了"证据：只要有一行取不到图就让它红，
  * rc=0 才等于"每一行空头像现在都指向一个真实存在的对象"。
  */
-@SpringBootTest
+@SpringBootTest(properties = {
+    // 门控测试要的是"补头像"这件事，不是"整条链路跑起来"；
+    // 轮询器留在这里会领走真实用户的任务，所以把首轮推迟到测试早就跑完之后
+    "palink.sandbox.poll-initial-delay-ms=86400000"
+})
 @EnabledIfSystemProperty(named = "palink.backfill.avatar", matches = "true")
 class AvatarBackfillTest {
 

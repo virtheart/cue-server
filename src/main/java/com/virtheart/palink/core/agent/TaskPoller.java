@@ -84,10 +84,28 @@ public class TaskPoller {
         executor.submit(() -> runAndSettle(task));
     }
 
+    /**
+     * 执行一条任务并把结局写回队列：正常返回标 SUCCEEDED，抛出去的东西一律落成 FAILED。
+     *
+     * <p>收尾是这个方法的全部意义 —— 漏了收尾那一行就永远停在 RUNNING，
+     * {@code uk_agent_running} 会把这个 Agent 之后每一条任务都卡住（整个 Agent 死锁），
+     * 而崩在池子里的线程没人会去 get() 它的 Future，所以这里必须自己兜住。
+     */
     private void runAndSettle(AgentTask task) {
         try {
             runner.run(task);
+            // succeed 与 run 在同一个 try 里：这条写万一失败会落到下面的 catch，记成 FAILED ——
+            // 回复其实已经进会话了，但留一条"跑完了却没人收尾"的 RUNNING 更糟（它还占死这个 Agent 的执行位）。
             taskQueue.succeed(task.getId());
+        }
+        catch (Error err) {
+            // NoClassDefFoundError / ExceptionInInitializerError 这类是从 provider 装配层穿出来的（本仓库已记过它的真实
+            // 形态，见 K8sClusterRegisterTest 的类注释）。只接 RuntimeException 时它会消失在没人 observe 的 Future 里：
+            // 日志一行都不留、状态停在 RUNNING、这个 Agent 从此卡死；而 Task 14 的回收器现在还不存在。
+            // 这里先把它收尾，但**不吞**——Error 原样抛出去：装配坏了不能被伪装成"这条任务失败了"。
+            log.error("任务遇到 Error，已按 FAILED 收尾 id={} agent={}", task.getId(), task.getAgentId(), err);
+            taskQueue.fail(task.getId(), err.getClass().getSimpleName() + ": " + err.getMessage());
+            throw err;
         }
         catch (RuntimeException ex) {
             log.warn("任务执行失败 id={} agent={}", task.getId(), task.getAgentId(), ex);

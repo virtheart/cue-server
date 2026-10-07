@@ -41,6 +41,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 那等于用一把一次性钥匙去加密真实的行，落库的密文 Task 5/8/16 再也解不开。
  * 合成钥匙只允许出现在不写库的门控证据跑里。
  *
+ * <p>这里的领取轮询是刻意停掉的（见类上那条 {@code poll-initial-delay-ms=86400000}）：本类连的就是
+ * {@code .env} 那个库，上下文一起来，轮询器会顺手把真实用户的 QUEUED 任务领走、烧掉真实的模型调用，
+ * 而这在这条"登记集群"的输出里完全看不见。
+ *
  * <p>三件事在这一个类里一起做，是因为它们必须同时成立才叫"注册好了"：
  * api_server_url 由 kubeconfig 派生（不是入参）、密文用当前主密钥、连通验证过。
  * 验证不过也要把行落库（verify_status=FAILED + last_error），
@@ -55,7 +59,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>不打印 kubeconfig 与主密钥的任何片段。
  */
-@SpringBootTest
+@SpringBootTest(properties = {
+    // 门控测试要的是"这一条 SQL/这一个类库的行为"，不是"整条链路跑起来"；
+    // 轮询器留在这里只会领走真实用户的任务，所以把首轮推迟到测试早就跑完之后
+    "palink.sandbox.poll-initial-delay-ms=86400000"
+})
 @EnabledIfSystemProperty(named = "palink.k8s.register", matches = "true")
 class K8sClusterRegisterTest {
 
