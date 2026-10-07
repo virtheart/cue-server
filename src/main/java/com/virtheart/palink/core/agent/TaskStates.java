@@ -25,6 +25,8 @@ public final class TaskStates {
      * @return 是否终态（终态行不再占这个 Agent 的执行位）
      */
     public static boolean isTerminal(String status) {
-        return TERMINAL.contains(status);
+        // Set.of(...).contains(null) 在 JDK 21 上抛 NPE，而不是返回 false：
+        // 这个判断常被用在"半个实体"上（还没写 status 的新行），必须按 null = 非终态回答
+        return status != null && TERMINAL.contains(status);
     }
 }
