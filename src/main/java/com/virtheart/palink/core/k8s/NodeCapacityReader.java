@@ -47,8 +47,12 @@ public class NodeCapacityReader {
     /**
      * 该集群所有 Ready 节点的 allocatable 之和。
      *
+     * <p>读不到返回 null，由 ClusterPool 退回声明容量。失败日志必须带 connCode：多集群是常态，
+     * 不写集群名就没人知道是哪一行退回了声明值。异常整个交给 SLF4J（不是只插
+     * {@code getMessage()}——NPE 的 message 是字面量 null，那样连原因都看不见，栈也丢了）。
+     *
      * @param client   集群客户端
-     * @param connCode 集群业务码，缓存键
+     * @param connCode 集群业务码，缓存键，也是失败日志里的那个集群身份
      * @return 容量；读不到返回 null
      */
     public Allocatable read(KubernetesClient client, String connCode) {
@@ -56,36 +60,42 @@ public class NodeCapacityReader {
         if (cached != null && Instant.now().isBefore(cached.expiresAt())) {
             return cached.value();
         }
-        Allocatable value = load(client);
-        if (value != null) {
-            cache.put(connCode, new Entry(value, Instant.now().plus(TTL)));
-        }
-        return value;
-    }
-
-    private Allocatable load(KubernetesClient client) {
         try {
-            long cpuMillis = 0L;
-            long memoryMb = 0L;
-            for (Node node : client.nodes().list().getItems()) {
-                if (!isReady(node)) {
-                    continue;
-                }
-                Map<String, Quantity> allocatable = node.getStatus().getAllocatable();
-                if (allocatable == null) {
-                    return null;    // 有一半读不到就当整体读不到，别拼一个假的总数
-                }
-                cpuMillis += cpuMillis(allocatable.get("cpu"));
-                memoryMb += memoryMb(allocatable.get("memory"));
+            Allocatable value = load(client);
+            if (value != null) {
+                cache.put(connCode, new Entry(value, Instant.now().plus(TTL)));
             }
-            // 一个 Ready 节点都没有也算"读到了"，读到的是 0：这种集群不该按声明容量被选中，
-            // 所以这里不能顺手改成 return null
-            return new Allocatable(cpuMillis, memoryMb);
+            return value;
         }
         catch (RuntimeException ex) {
-            log.warn("读节点容量失败，退回集群声明容量：{}", ex.getMessage());
+            log.warn("读集群 {} 的节点容量失败，退回集群声明容量：{}", connCode, ex.toString(), ex);
             return null;
         }
+    }
+
+    /**
+     * 真去 list nodes 求和。失败以异常抛出去，由 {@link #read} 收——只有那里知道读的是哪个集群。
+     *
+     * @param client 集群客户端
+     * @return 容量；有 Ready 节点没带 allocatable 时返回 null（不拼部分总数）
+     */
+    private Allocatable load(KubernetesClient client) {
+        long cpuMillis = 0L;
+        long memoryMb = 0L;
+        for (Node node : client.nodes().list().getItems()) {
+            if (!isReady(node)) {
+                continue;
+            }
+            Map<String, Quantity> allocatable = node.getStatus().getAllocatable();
+            if (allocatable == null) {
+                return null;    // 有一半读不到就当整体读不到，别拼一个假的总数
+            }
+            cpuMillis += cpuMillis(allocatable.get("cpu"));
+            memoryMb += memoryMb(allocatable.get("memory"));
+        }
+        // 一个 Ready 节点都没有也算"读到了"，读到的是 0：这种集群不该按声明容量被选中，
+        // 所以这里不能顺手改成 return null
+        return new Allocatable(cpuMillis, memoryMb);
     }
 
     private static boolean isReady(Node node) {
