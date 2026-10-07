@@ -26,7 +26,8 @@ import java.util.List;
  * 也不许把非 {@link ClusterExhaustedException} 的异常丢给调用方。
  *
  * <p>生产构造走库（{@code K8sClusterMapper} 出候选，已占那一项由 {@link UsageProvider} 提供，
- * Task 8 换成对 cue_sandbox 的求和），测试构造只喂候选、容量与已占三个源——挑选逻辑必须能脱离数据库测。
+ * 真实实现 {@code SandboxUsageQuery} 对 cue_sandbox 的 active_flag = 1 求和），
+ * 测试构造只喂候选、容量与已占三个源——挑选逻辑必须能脱离数据库测。
  */
 @Slf4j
 @Component
@@ -83,7 +84,7 @@ public class ClusterPool {
         this.fixedUsage = usage;
     }
 
-    /** 某集群非终态沙盒已占用的资源。真实实现见 {@code SandboxUsageQuery}（Task 8）。 */
+    /** 某集群非终态沙盒已占用的资源。真实实现是 {@code SandboxUsageQuery}：对 cue_sandbox 按 active_flag = 1 求和。 */
     @FunctionalInterface
     public interface UsageProvider {
 

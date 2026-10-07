@@ -1,0 +1,27 @@
+-- Agent 沙盒账本：1 个 Agent 同时只允许一个非终态沙盒，这条规则落在数据库而不是代码里
+CREATE TABLE IF NOT EXISTS `cue_sandbox` (
+    `id`           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '沙盒ID',
+    `agent_id`     BIGINT UNSIGNED NOT NULL COMMENT '归属智能体，指向 cue_agent.id；1:1 就钉在这一列',
+    `user_id`      BIGINT UNSIGNED NOT NULL COMMENT '归属用户，跨用户访问一律拒绝',
+    `task_id`      BIGINT UNSIGNED DEFAULT NULL COMMENT '建它或最后使用它的任务，指向 cue_task.id',
+    `conn_code`    VARCHAR(64)     NOT NULL COMMENT '所在集群业务码，指向 cue_k8s_cluster.conn_code',
+    `namespace`    VARCHAR(63)     NOT NULL COMMENT 'Pod 命名空间',
+    `pod_name`     VARCHAR(63)     NOT NULL COMMENT 'Pod 名，同 Agent 重建时换名',
+    `pod_uid`      VARCHAR(64)     NOT NULL DEFAULT '' COMMENT 'Pod UID，对账用：同名重建要能认出不是同一个',
+    `profile`      VARCHAR(16)     NOT NULL DEFAULT 'DEV' COMMENT '档位，一期只有 DEV',
+    `image`        VARCHAR(255)    NOT NULL COMMENT '建时镜像，事后改配置不影响已跑的行',
+    `cpu_millis`   INT UNSIGNED    NOT NULL COMMENT '实配 CPU 毫核，余量求和按它',
+    `memory_mb`    INT UNSIGNED    NOT NULL COMMENT '实配内存 MB，同上',
+    `state`        VARCHAR(16)     NOT NULL DEFAULT 'RESERVED' COMMENT 'RESERVED 占位 STARTING 建Pod RUNNING 可用 RELEASING 停中 RELEASED 已停 FAILED 建失败 LOST 对账丢失',
+    `active_flag`  TINYINT GENERATED ALWAYS AS (IF(`state` IN ('RESERVED','STARTING','RUNNING','RELEASING') AND `deleted` = 0, 1, NULL)) STORED COMMENT '非终态=1 终态=NULL；配 UNIQUE(agent_id, active_flag) 做 1:1',
+    `expires_at`   DATETIME(3)     NOT NULL COMMENT '兜底回收时刻，建时=now+TTL，每次执行顺延',
+    `stop_reason`  VARCHAR(512)    NOT NULL DEFAULT '' COMMENT '停止/失败原因，空串=正常停止',
+    `released_at`  DATETIME(3)     DEFAULT NULL COMMENT '进入终态的时刻',
+    `create_time`  DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
+    `update_time`  DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '更新时间',
+    `deleted`      TINYINT         NOT NULL DEFAULT 0 COMMENT '逻辑删除：0正常 1已删除；删掉就不占 1:1 额度',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_agent_active` (`agent_id`, `active_flag`),
+    KEY `idx_state_expires` (`state`, `expires_at`),
+    KEY `idx_conn_state` (`conn_code`, `state`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = 'Agent 沙盒账本';

@@ -1,0 +1,77 @@
+package com.virtheart.palink.core.sandbox;
+
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * 状态集合与 DDL 里生成列的判定必须一致：ACTIVE 少一个状态，那个状态的行就不占额度；
+ * ACTIVE 多一个终态，沙盒就再也建不回来。两处靠这段测试对齐，别靠记忆。
+ *
+ * <p>前两条只钉 Java 这一侧（改 DDL 时一声不吭），第三条去读真实的 {@code sql/cue_sandbox.sql}：
+ * 抠出生成列 {@code IN (...)} 里那串状态，与 {@link SandboxStates#activeStates()} 整串比相等。
+ * 只有这样，"一处规则而不是两处"才是事实而不是注释里的愿望。
+ */
+class SandboxStatesTest {
+
+    /** 生成列判定里的 IN 清单；捕获组只要括号内那一段。 */
+    private static final Pattern IN_LIST = Pattern.compile("IN\\s*\\(([^)]*)\\)");
+
+    @Test
+    void 非终态四个终态三个() {
+        assertThat(SandboxStates.activeStates())
+            .isEqualTo(Set.of("RESERVED", "STARTING", "RUNNING", "RELEASING"));
+    }
+
+    @Test
+    void 终态判定与集合互斥() {
+        for (String active : SandboxStates.activeStates()) {
+            assertThat(SandboxStates.isTerminal(active)).as(active).isFalse();
+        }
+        assertThat(SandboxStates.isTerminal("RELEASED")).isTrue();
+        assertThat(SandboxStates.isTerminal("FAILED")).isTrue();
+        assertThat(SandboxStates.isTerminal("LOST")).isTrue();
+    }
+
+    @Test
+    void DDL生成列里的非终态清单与Java集合一字不差() throws IOException {
+        assertThat(activeFlagStatesFromDdl())
+            .as("cue_sandbox.active_flag 的生成列判定与 SandboxStates.ACTIVE 必须是同一串状态；"
+                + "两边不同步时 uk_agent_active 管的行与 isActive 说的行就不是同一批，1:1 就散了")
+            .isEqualTo(SandboxStates.activeStates());
+    }
+
+    /**
+     * 从 classpath 上的 cue_sandbox.sql 里取出 active_flag 生成列 IN (...) 中的状态名。
+     *
+     * <p>读 classpath 不读源码路径：surefire 跑之前会 process-resources，拿到的一定是本次构建的那份；
+     * 按 {@code src/main/resources/...} 去读则依赖工作目录，换个人跑就红在"文件找不到"上。
+     * 资源不在、行数不是 1、没有 IN 清单，三种情况都在这里当场失败——静默跳过等于这条约束没人守。
+     */
+    private static Set<String> activeFlagStatesFromDdl() throws IOException {
+        String ddl;
+        try (InputStream in = SandboxStatesTest.class.getResourceAsStream("/sql/cue_sandbox.sql")) {
+            assertThat(in).as("sql/cue_sandbox.sql 没在 classpath 上").isNotNull();
+            ddl = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        List<String> columns = ddl.lines()
+            .filter(line -> line.strip().startsWith("`active_flag`"))
+            .toList();
+        assertThat(columns).as("DDL 里 active_flag 生成列应当只有一行").hasSize(1);
+        Matcher matcher = IN_LIST.matcher(columns.get(0));
+        assertThat(matcher.find()).as("active_flag 的判定里要有 state IN (...) 这一串").isTrue();
+        return Arrays.stream(matcher.group(1).split(","))
+            .map(state -> state.strip().replace("'", ""))
+            .collect(Collectors.toSet());
+    }
+}
