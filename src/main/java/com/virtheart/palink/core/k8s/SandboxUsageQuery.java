@@ -24,6 +24,8 @@ public class SandboxUsageQuery implements ClusterPool.UsageProvider {
      */
     @Override
     public NodeCapacityReader.Allocatable used(String connCode) {
+        // 不加 null 兜底：没有 GROUP BY 的聚合恒返回一行（空集群是 COALESCE 兜出的 0/0），
+        // row 为 null 只会发生在有人给这条 SQL 加了分组之后——真要改那条 SQL，这一跳与 SandboxUsageQueryTest 一起改
         SandboxMapper.UsageRow row = sandboxMapper.sumActiveUsage(connCode);
         return new NodeCapacityReader.Allocatable(row.cpuMillis(), row.memoryMb());
     }

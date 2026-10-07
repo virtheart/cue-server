@@ -53,12 +53,18 @@ class SandboxConstraintTest {
         return Long.parseLong(System.getProperty("palink.test.agent-id", "9001"));
     }
 
+    /** 领取测试里"别的 Agent"用的 id：与 {@link #agentId()} 及其 +1 都不撞。 */
+    private static long freeAgent() {
+        return agentId() + 2;
+    }
+
     @AfterEach
     void cleanUp() {
-        long other = agentId() + 1;
-        sandboxMapper.delete(Wrappers.<Sandbox>lambdaQuery()
-            .in(Sandbox::getAgentId, List.of(agentId(), other)));
-        taskMapper.delete(Wrappers.<AgentTask>lambdaQuery().eq(AgentTask::getAgentId, agentId()));
+        // +1 是"集群求和"那条造的终态沙盒，+2 是"领取查询"那条造的别的 Agent 的两条任务；
+        // 沙盒与任务都按这三个 id 清，漏一个就会把下一轮跑的造数前提弄脏
+        List<Long> agents = List.of(agentId(), agentId() + 1, freeAgent());
+        sandboxMapper.delete(Wrappers.<Sandbox>lambdaQuery().in(Sandbox::getAgentId, agents));
+        taskMapper.delete(Wrappers.<AgentTask>lambdaQuery().in(AgentTask::getAgentId, agents));
     }
 
     private Sandbox sandboxRow(String state) {
@@ -106,14 +112,17 @@ class SandboxConstraintTest {
         Sandbox first = sandboxMapper.selectActiveByAgent(agentId());
         // 先证明"占着"：第二条非终态插不进去
         assertThatThrownBy(() -> sandboxMapper.insert(sandboxRow(SandboxStates.RUNNING)))
-            .isInstanceOf(DuplicateKeyException.class);
+            .isInstanceOf(DuplicateKeyException.class)
+            .hasMessageContaining("uk_agent_active");
         // 再证明 deleted 也参与生成列：逻辑删除第一条之后，第二条就该插得进
         sandboxMapper.deleteById(first.getId());
 
         Sandbox third = sandboxRow(SandboxStates.RESERVED);
         sandboxMapper.insert(third);
 
-        assertThat(third.getId()).isNotNull();
+        // 与"进终态之后可以再建一条"同一口径：回读确认占着额度的就是这条新行
+        // （只断言 third.getId() 非 null 等于让 MyBatis 的回填替数据库作证，插被拒也照样非 null）
+        assertThat(sandboxMapper.selectActiveByAgent(agentId()).getId()).isEqualTo(third.getId());
     }
 
     @Test
@@ -188,10 +197,31 @@ class SandboxConstraintTest {
             .hasMessageContaining("uk_agent_running");
     }
 
+    /**
+     * 领取查询的真实语义，不是"没领到那条坏的就算过"。
+     *
+     * <p>brief 给的写法 {@code assertThat(claimable).isNotEqualTo(second.getId())} 在真库上是<b>空过的</b>：
+     * 那个库里只有这一个 Agent 的两条任务，第一条转 RUNNING 之后派生表就是空集，{@code claimable} 为
+     * {@code null}，"不等于 second 的 id" 自动成立——把领取 SQL 改成永远返回空，这一条照样绿。
+     * （评审按原造数手跑同一条 SQL 得到的是 0 行；本轮把窗口改成 {@code LIMIT 0} 跑同一条测试，
+     * 旧写法绿、新写法红在 {@code expected: …L but was: null}，两者同向。）
+     *
+     * <p>现在补上另一个 Agent 的两条：seq 1 已收尾（{@code SUCCEEDED}，故意比排队那条小）、seq 3 在排队。
+     * 断言领到的正是排队那条，一次钉住三件事：正忙 Agent 的后来者没被领走（少了 {@code NOT EXISTS} 反连接
+     * 它会以 seq 2 抢到队首）、别的 Agent 照旧被服务（永远返回空的写法在这里必红）、
+     * 收尾过的不许重领（少了 {@code x.status = 'QUEUED'} 就会领到 seq 1 那条）。
+     *
+     * <p>这条只回答"选出的是哪一行"，不回答"领的时候加了哪几把锁"：这里单会话、跑在 autocommit 里，
+     * {@code SKIP LOCKED} 与派生表窗口的锁面收益根本不会显现（那是 Task 7 用两个并发会话实测过的，
+     * 见 {@code AgentTaskMapper} 的类注释）。把派生表整层拆掉写成单级查询，语义不变，这条照绿——别指望它守着窗口。
+     */
     @Test
     void 领取查询会跳过正忙的那个Agent() {
         taskMapper.insert(queuedTask(1L));
         taskMapper.insert(queuedTask(2L));
+        taskMapper.insert(task(freeAgent(), 1L, "SUCCEEDED"));
+        AgentTask waiting = task(freeAgent(), 3L, "QUEUED");
+        taskMapper.insert(waiting);
         AgentTask first = taskMapper.selectOne(Wrappers.<AgentTask>lambdaQuery()
             .eq(AgentTask::getAgentId, agentId()).eq(AgentTask::getSeq, 1L));
         AgentTask second = taskMapper.selectOne(Wrappers.<AgentTask>lambdaQuery()
@@ -200,17 +230,23 @@ class SandboxConstraintTest {
 
         Long claimable = taskMapper.selectClaimableId();
 
-        // 这个 Agent 的第二条不该被领走；领到别的 Agent 的行也算通过，但绝不能是 second 这条
-        assertThat(claimable).isNotEqualTo(second.getId());
+        assertThat(claimable)
+            .as("正忙 Agent 的第二条（id=%s）不该被领走，别的 Agent 排队那条（id=%s）必须领得到，"
+                + "已收尾的那条更不许被重领", second.getId(), waiting.getId())
+            .isEqualTo(waiting.getId());
     }
 
     private AgentTask queuedTask(long seq) {
+        return task(agentId(), seq, "QUEUED");
+    }
+
+    private AgentTask task(long agentId, long seq, String status) {
         AgentTask task = new AgentTask();
-        task.setAgentId(agentId());
+        task.setAgentId(agentId);
         task.setUserId(1L);
         task.setConversationId("665f0c000000000000000000");
         task.setTriggerType("USER");
-        task.setStatus("QUEUED");
+        task.setStatus(status);
         task.setSeq(seq);
         task.setError("");
         return task;
