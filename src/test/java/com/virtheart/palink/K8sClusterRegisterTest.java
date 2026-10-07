@@ -37,21 +37,33 @@ import static org.assertj.core.api.Assertions.assertThat;
  * </pre>
  * 跑之前 {@code palink.sandbox.master-key}（.env 的 {@code K8S_MASTER_KEY}）必须已配好，
  * 否则上下文起不来——那是 {@code CredentialCipher} 刻意的 fail-fast，不要为了让这类跑绿而放宽。
+ * 真跑时<b>不要</b>在命令行加 {@code -Dpalink.sandbox.master-key=…}：命令行属性压过 .env 的导入，
+ * 那等于用一把一次性钥匙去加密真实的行，落库的密文 Task 5/8/16 再也解不开。
+ * 合成钥匙只允许出现在不写库的门控证据跑里。
  *
  * <p>三件事在这一个类里一起做，是因为它们必须同时成立才叫"注册好了"：
  * api_server_url 由 kubeconfig 派生（不是入参）、密文用当前主密钥、连通验证过。
  * 验证不过也要把行落库（verify_status=FAILED + last_error），
  * 让下一次调度能看见原因，而不是等到建沙盒时才失败。
+ * catch 只接 RuntimeException：HTTP provider 层装配出来的 {@code NoClassDefFoundError} 之类的 {@code Error}
+ * 会直接穿出去、一行都不落库——这是有意的，装配问题不该被伪装成"这个集群连不上"。
  *
  * <p>可重复执行：同一 conn_code 再跑一次是 UPDATE 而不是 INSERT（逻辑删除的行不算命中，
  * 由 {@code uk_conn_code_active} 保证活行唯一）。每次重登记都把 verify_status 打回 UNKNOWN
- * 再验，凭据换了也不会留下一个过期的 PASSED。
+ * 再验，凭据换了也不会留下一个过期的 PASSED；update_time 交给 MySQL 的 ON UPDATE 往前推（见写库前那段注释），
+ * verified_at 也在探测前清空，失败的这次不会顶着上一次成功的时间戳。
  *
  * <p>不打印 kubeconfig 与主密钥的任何片段。
  */
 @SpringBootTest
 @EnabledIfSystemProperty(named = "palink.k8s.register", matches = "true")
 class K8sClusterRegisterTest {
+
+    /** cluster_version 是 VARCHAR(32)：第三方版本串再长也不能把它撑成 1406。 */
+    private static final int CLUSTER_VERSION_MAX_LEN = 32;
+
+    /** last_error 是 VARCHAR(512)，沿用既有口径截到 500。 */
+    private static final int LAST_ERROR_MAX_LEN = 500;
 
     @Autowired
     private K8sClusterMapper clusterMapper;
@@ -92,30 +104,65 @@ class K8sClusterRegisterTest {
         row.setVerifyStatus("UNKNOWN");
         row.setLastError("");
         row.setClusterVersion("");
+        // verified_at 只在成功路径写，所以探测前先清掉：清不掉的话，一次失败的重跑会顶着
+        // 上一次成功的时间戳配上 FAILED 的状态，和列注释"最近一次验证时刻"对不上。
+        row.setVerifiedAt(null);
 
         try (KubernetesClient client =
                  new KubernetesClientBuilder().withConfig(Config.fromKubeconfig(kubeconfig)).build()) {
-            row.setClusterVersion(client.getKubernetesVersion().getGitVersion());
+            // 截到列宽而不是原样写：版本串来自第三方，超长会在 catch 之外抛 MySQL 1406，
+            // 那样连"FAILED + last_error"这条留痕都没了。要留全文是改 DDL 的事，不归这个口子。
+            row.setClusterVersion(cut(client.getKubernetesVersion().getGitVersion(), CLUSTER_VERSION_MAX_LEN));
             row.setVerifyStatus("PASSED");
             row.setVerifiedAt(LocalDateTime.now());
         }
         catch (RuntimeException ex) {
-            String message = ex.getClass().getSimpleName() + ": " + ex.getMessage();
+            // toString 而不是"类名: message"：没有 message 的异常后者会写成 "FooException: null"，
+            // 白丢栈顶那一行的线索
             row.setVerifyStatus("FAILED");
-            row.setLastError(message.length() > 500 ? message.substring(0, 500) : message);
+            row.setLastError(cut(ex.toString(), LAST_ERROR_MAX_LEN));
         }
+        // createTime/updateTime 必须是 null 才写库：MP 默认的 NOT_NULL 策略会把非 null 字段整个塞进 SET 子句，
+        // 而 MySQL 不对"被显式赋值"的列执行 ON UPDATE CURRENT_TIMESTAMP(3)。UPDATE 分支复用的是查出来的实体，
+        // 带着库里的旧时间戳就等于把 update_time 钉回登记前的那一刻——而这一列正是客户端缓存的版本号
+        // （Task 5 按 conn_code + update_time 缓存），钉住了就是换了凭据旧客户端照用。
+        row.setCreateTime(null);
+        row.setUpdateTime(null);
         if (created) {
             clusterMapper.insert(row);
         }
         else {
-            clusterMapper.updateById(row);
+            // verified_at 得由 wrapper 显式写：updateById 在 NOT_NULL 策略下直接跳过 null 字段，
+            // 失败时根本清不掉这一列（把渲染出来的 SET 清单打出来看过，里面没有 verified_at）。
+            // 实体里先置 null，让这一列在 SET 中只出现一次，写 null 还是写这次的时间都由 wrapper 说了算。
+            // 条件按 id 锁定这一行，不会波及别的集群。
+            LocalDateTime verifiedAt = row.getVerifiedAt();
+            row.setVerifiedAt(null);
+            clusterMapper.update(row, Wrappers.<K8sCluster>lambdaUpdate()
+                .set(K8sCluster::getVerifiedAt, verifiedAt)
+                .eq(K8sCluster::getId, row.getId()));
         }
 
         K8sCluster saved = clusterMapper.selectOne(Wrappers.<K8sCluster>lambdaQuery()
             .eq(K8sCluster::getConnCode, connCode));
+        assertThat(saved).as("写完回读不到这一行（连错库？同码刚被逻辑删除？）").isNotNull();
         assertThat(saved.getVerifyStatus())
             .as("连通验证必须过；失败原因看库里的 last_error").isEqualTo("PASSED");
         assertThat(saved.getApiServerUrl()).isEqualTo(view.apiServerUrl());
+        // 这是本类唯一的静默通过路径：/version 返回 200 但 JSON 里没有 gitVersion，
+        // MP 会把 null 从 SET 里丢掉，于是 PASSED 配一个空版本
+        assertThat(saved.getClusterVersion()).as("验证过了却没读到版本串").isNotBlank();
         assertThat(saved.getKubeconfigCipher()).doesNotContain("apiVersion");
+        // 上一行只是"密文不像明文"，任何一把钥匙的 AES-GCM 输出都满足它；
+        // 这一行才证明在用的这把钥匙能原样读回写进去的东西——用错钥匙（比如手滑加了 -D master-key）就在这里红
+        assertThat(new String(cipher.decrypt(saved.getKubeconfigCipher()), StandardCharsets.UTF_8))
+            .as("密文必须能用当前主密钥原样解回 kubeconfig").isEqualTo(kubeconfig);
+    }
+
+    private static String cut(String value, int maxLen) {
+        if (value == null) {
+            return "";
+        }
+        return value.length() <= maxLen ? value : value.substring(0, maxLen);
     }
 }
