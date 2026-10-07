@@ -1,6 +1,8 @@
 package com.virtheart.palink.core.sandbox;
 
-import lombok.Data;
+import lombok.Getter;
+import lombok.Setter;
+import lombok.ToString;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
@@ -10,7 +12,10 @@ import org.springframework.stereotype.Component;
  * <p>{@code masterKey} 是 kubeconfig 的 AES-GCM 主密钥（base64，32 字节），只从环境变量注入，
  * 不进仓库也不进库；它为空时 CredentialCipher 直接拒绝构造，不做"开发期先明文"的降级。
  */
-@Data
+@Getter
+@Setter
+// 不用 @Data：生成的 toString 会把 masterKey 一起打出来，而它只该存在于启动参数里
+@ToString(exclude = "masterKey")
 @Component
 @ConfigurationProperties(prefix = "palink.sandbox")
 public class SandboxProperties {
@@ -32,9 +37,6 @@ public class SandboxProperties {
 
     /** stdout/stderr 各自截断上限，字节。 */
     private int stdoutLimitBytes = 64 * 1024;
-
-    /** 兜底回收 TTL 分钟数（每次执行顺延）。 */
-    private long ttlMinutes = 30L;
 
     /** 兜底扫描间隔毫秒。 */
     private long reaperIntervalMs = 60_000L;

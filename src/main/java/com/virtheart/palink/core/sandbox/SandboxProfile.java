@@ -20,20 +20,42 @@ public enum SandboxProfile {
     /** 最长存活秒数，同时落进 Pod 的 activeDeadlineSeconds——服务端挂了也由 K8s 收掉。 */
     private final long maxLifetimeSeconds;
 
+    /**
+     * 三个数字随枚举常量写死，档位才是发布物的一部分。
+     *
+     * @param cpuMillis 申请的 CPU，毫核
+     * @param memoryMb 申请的内存，MB
+     * @param maxLifetimeSeconds 最长存活秒数
+     */
     SandboxProfile(int cpuMillis, int memoryMb, long maxLifetimeSeconds) {
         this.cpuMillis = cpuMillis;
         this.memoryMb = memoryMb;
         this.maxLifetimeSeconds = maxLifetimeSeconds;
     }
 
+    /**
+     * 取该档位申请的 CPU。
+     *
+     * @return 毫核（milli-cores），与 cue_sandbox.cpu_millis 同单位
+     */
     public int cpuMillis() {
         return cpuMillis;
     }
 
+    /**
+     * 取该档位申请的内存。
+     *
+     * @return MB，与 cue_sandbox.memory_mb 同单位
+     */
     public int memoryMb() {
         return memoryMb;
     }
 
+    /**
+     * 取该档位的最长存活时间，沙盒存活时长的唯一来源。
+     *
+     * @return 秒数，同时落进 Pod 的 activeDeadlineSeconds
+     */
     public long maxLifetimeSeconds() {
         return maxLifetimeSeconds;
     }
