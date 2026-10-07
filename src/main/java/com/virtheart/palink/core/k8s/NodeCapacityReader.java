@@ -78,6 +78,8 @@ public class NodeCapacityReader {
                 cpuMillis += cpuMillis(allocatable.get("cpu"));
                 memoryMb += memoryMb(allocatable.get("memory"));
             }
+            // 一个 Ready 节点都没有也算"读到了"，读到的是 0：这种集群不该按声明容量被选中，
+            // 所以这里不能顺手改成 return null
             return new Allocatable(cpuMillis, memoryMb);
         }
         catch (RuntimeException ex) {
