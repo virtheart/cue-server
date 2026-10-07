@@ -35,6 +35,22 @@
         </pluginRepository>
     </pluginRepositories>
 
+    <dependencyManagement>
+        <dependencies>
+            <!--
+              fabric8 必须用 BOM 对齐：只钉 kubernetes-client 会让 client 与 kubernetes-model-*
+              劈叉，运行期 NoClassDefFoundError（model 的类在传递依赖里）。
+              7.8.0 在 aliyun 实测可达（bom 与 client 都是 200）。
+            -->
+            <dependency>
+                <groupId>io.fabric8</groupId>
+                <artifactId>kubernetes-client-bom</artifactId>
+                <version>7.8.0</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <dependency>
@@ -179,6 +195,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-mongodb-test</artifactId>
             <scope>test</scope>
+        </dependency>
+        <!-- K8s 客户端：建 Pod / 等就绪 / 删 Pod / pod proxy 全走它。 -->
+        <dependency>
+            <groupId>io.fabric8</groupId>
+            <artifactId>kubernetes-client</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>

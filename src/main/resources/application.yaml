@@ -69,3 +69,10 @@ mybatis-plus:
       logic-delete-field: deleted # 全局逻辑删除字段名(deleted为实体类属性名称)
       logic-delete-value: 1 # 逻辑已删除值。可选，默认值为 1
       logic-not-delete-value: 0 # 逻辑未删除值。可选，默认值为 0
+
+############## 沙盒与 K8s（docs/superpowers/specs/2026-10-07-agent-sandbox-design.md） ##############
+palink:
+  sandbox:
+    namespace: ${SANDBOX_NAMESPACE:palink-sandbox}
+    image: ${SANDBOX_IMAGE:palink-sandbox-dev:local}
+    master-key: ${K8S_MASTER_KEY:}
