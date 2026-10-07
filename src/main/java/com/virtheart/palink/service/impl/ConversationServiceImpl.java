@@ -14,9 +14,9 @@ import com.mongodb.client.model.FindOneAndUpdateOptions;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.ReturnDocument;
 import com.mongodb.client.model.UpdateOptions;
+import com.virtheart.palink.core.agent.TaskQueue;
 import com.virtheart.palink.core.exception.BizException;
 import com.virtheart.palink.core.file.AvatarView;
-import com.virtheart.palink.core.model.AgentReplyService;
 import com.virtheart.palink.core.model.MessageWriter;
 import com.virtheart.palink.entity.Agent;
 import com.virtheart.palink.entity.vo.ConversationVO;
@@ -80,8 +80,8 @@ public class ConversationServiceImpl implements ConversationService {
 
     private final AgentMapper agentMapper;
 
-    /** 用户消息落库后由它让 Agent 回一句，异步，不占这个请求。 */
-    private final AgentReplyService agentReplyService;
+    /** 用户消息落库后往里放一条任务，由 TaskPoller 领取执行；这个请求不等模型。 */
+    private final TaskQueue taskQueue;
 
     /** 会话列表里的头像是给端上直接画的，库里那一列存的是 key，出口在这一处展开。 */
     private final AvatarView avatarView;
@@ -187,9 +187,8 @@ public class ConversationServiceImpl implements ConversationService {
             throw new BizException(HttpStatus.BAD_REQUEST.value(), messageType + " 类型的 content 要是 JSON 对象");
         }
         Document doc = messageWriter.append(conversationId, "USER", userId, messageType, content, "FINAL");
-        // 消息落库后让 Agent 回一句。这里不阻塞等待：模型思考要十几秒起步，
-        // 客户端按 seq 轮询补齐就能看到那条 AGENT 消息，将来换成 WS 推送只是把"轮询"换成"被通知"。
-        agentReplyService.replyLater(conversationId, conversation.getLong("agentId"), userId);
+        // 不再直接 submit 线程池：入队由 cue_task 管串行与重启不丢（spec §4）
+        taskQueue.enqueue(conversation.getLong("agentId"), userId, conversationId, doc.getLong("seq"));
         return toMessageVO(doc);
     }
 

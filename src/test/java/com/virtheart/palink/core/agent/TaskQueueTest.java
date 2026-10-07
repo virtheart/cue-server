@@ -11,6 +11,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -182,5 +184,23 @@ class TaskQueueTest {
         queue.fail(7L, "沙盒没起来");
 
         assertThat(logs.list).isEmpty();
+    }
+
+    /**
+     * 钉住两件事：claim 必须自己在事务里（否则那条 FOR UPDATE 语句返回就放锁，SKIP LOCKED 形同装饰），
+     * 而且必须是 REQUIRES_NEW（外层若已有事务，正忙那条路的 1062 会变成 1205 锁等待，
+     * 抛出的是本方法不接的 CannotAcquireLockException —— 一次正常排队变成异常风暴）。
+     *
+     * <p>这里用反射读注解而不是起 Spring：唯一的持久办法需要一个能连的库，那是门控测试的活
+     * （见 Task 16）；而"注解被删/被改成 REQUIRED"这种回归，两行反射就拦得住。
+     */
+    @Test
+    void 领取必须是独立短事务且不许把执行包进去() throws NoSuchMethodException {
+        Transactional tx = TaskQueue.class.getMethod("claim").getAnnotation(Transactional.class);
+
+        assertThat(tx).as("claim() 上的 @Transactional 被删掉了").isNotNull();
+        assertThat(tx.propagation()).isEqualTo(Propagation.REQUIRES_NEW);
+        assertThat(TaskPoller.class.getMethod("poll").getAnnotation(Transactional.class))
+            .as("poll() 不许加事务：runner 要跑几十秒，锁会挂在那儿").isNull();
     }
 }

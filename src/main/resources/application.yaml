@@ -27,6 +27,11 @@ spring:
     multipart:
       max-file-size: 10MB
       max-request-size: 12MB
+  # 调度线程数：Boot 默认只给 1 个，那样任务领取轮询与沙盒回收器（Task 14）会互相饿死——回收器一次 K8s 调用要占着线程几秒
+  task:
+    scheduling:
+      pool:
+        size: 2
 
 ############## RustFS（S3 兼容对象存储） ##############
 rustfs:

@@ -15,8 +15,8 @@ import java.time.LocalDateTime;
  * Agent 任务，对应表 cue_task。
  *
  * <p>存在的理由只有一句：同一 Agent 的任务必须排队串行，而沙盒是 Agent 的独占资源（spec §4）。
- * 今天 AgentReplyService 是"来消息就 submit 进 4 线程池"，两条消息并发到达就有两个线程
- * 同时抢同一个 Agent 的那一个沙盒。
+ * 改之前的 {@code AgentReplyService} 是"来消息就 submit 进 4 线程池"，两条消息并发到达就有两个线程
+ * 同时抢同一个 Agent 的那一个沙盒；排队挪进这张表之后，串行由 {@code uk_agent_running} 判。
  */
 @Data
 @TableName("cue_task")
