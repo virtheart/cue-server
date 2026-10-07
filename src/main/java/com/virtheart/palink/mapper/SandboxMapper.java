@@ -17,10 +17,10 @@ import java.util.List;
  * 生成列是唯一键的一部分，用它查就等价于查唯一键管着的那批行，不会出现两边判据不同步。
  *
  * <p>手写 SQL 的逻辑删除条件：{@code @TableLogic} 只改写 MP 自己生成的语句与 Wrapper 查询，这里得自己带。
- * 带 {@code active_flag = 1} 的那四条不必再写 {@code deleted = 0}——生成列的表达式就是
+ * 五条按 {@code active_flag = 1} 收的语句不必再写 {@code deleted = 0}——生成列的表达式就是
  * {@code state IN (非终态) AND deleted = 0}，被逻辑删除的行 active_flag 已是 NULL、根本进不来；
- * {@link #transition} 不按 active_flag 收（RELEASING→RELEASED 这类迁移两端都可能是终态），所以它把
- * {@code deleted = 0} 明写在 WHERE 里。
+ * {@link #transition} 不同：它收的是调用方给的那个前置状态，不预设起点一定在非终态里，
+ * 也就不能靠生成列替它挡掉已删除的行——{@code deleted = 0} 得明写在 WHERE 里。
  */
 @Mapper
 public interface SandboxMapper extends MPJBaseMapper<Sandbox> {
