@@ -13,34 +13,46 @@ import io.fabric8.kubernetes.client.Config;
 public record KubeConfigView(String apiServerUrl, String namespace) {
 
     /**
-     * fabric8 读不到"当前上下文指向的集群"时给出的兜底地址——那是它假设自己跑在 Pod 里时的集群内地址。
+     * fabric8 在 current-context 指不出集群时退回的自指地址。
      *
-     * <p>实测（fabric8 7.8.0）：current-context 整个缺失、current-context 指向不存在的上下文、
-     * 上下文里的 cluster 名在 clusters 里找不到，三种情况都不抛异常，安静返回
-     * {@code https://kubernetes.default.svc/}（带尾斜杠）。这一列要是照原样入库，
-     * 平台客户端就会被指到"平台自己"，所以它必须是拒绝入库的一种，而不是一个看起来正常的值。
+     * <p>实测（7.8.0）：上下文缺失、上下文名指错、clusters 里的名字对不上，三种坏 kubeconfig
+     * 都塌到这一个值上，而且不抛异常。所以"派生出地址"这句话必须由我们自己验，
+     * 不能指望 fabric8 报错。
      */
-    private static final String IN_CLUSTER_FALLBACK = "https://kubernetes.default.svc";
+    private static final String IN_CLUSTER = "https://kubernetes.default.svc";
 
     /**
      * 用 fabric8 自己的解析器读 kubeconfig。
      *
+     * <p>四条拒绝：输入为空、读不出地址、地址不是 https、地址落到了集群内自指地址。
+     * 后两条是自检（sanity filter），不是主机白名单：这里不判断某台主机该不该信、
+     * 证书是否被信任、网络是否可达。安全性来自"地址由服务端从 kubeconfig 派生、不接受入参"
+     * （spec §2.1），而不是来自这两条前缀比较。
+     *
      * @param kubeconfigYaml kubeconfig 原文
      * @return 派生视图
-     * @throws IllegalArgumentException 解析不出当前上下文指向的地址（上下文缺失、集群名对不上、
-     *                                  不是 https 地址，或落到了集群内兜底值）
+     * @throws IllegalArgumentException kubeconfig 为空，或解析不出当前上下文指向的地址
+     *                                  （上下文缺失、集群名对不上、非 https、落到了集群内自指地址）
      */
     public static KubeConfigView parse(String kubeconfigYaml) {
+        if (kubeconfigYaml == null || kubeconfigYaml.isBlank()) {
+            // 不先拦这一步，空串会以 fabric8 内部的 NullPointerException 冒出来，
+            // 而 @throws 承诺的是 IllegalArgumentException：契约要能被操作者读懂
+            throw new IllegalArgumentException("kubeconfig 为空，无法派生 API Server 地址");
+        }
         Config config = Config.fromKubeconfig(kubeconfigYaml);
         String masterUrl = config.getMasterUrl();
         if (masterUrl == null || masterUrl.isBlank()) {
             throw new IllegalArgumentException(
                 "kubeconfig 解析不出 API Server 地址，检查 current-context 与 clusters 是否对得上");
         }
-        // 只认 https：kubeconfig 里的 server 是明文 http 的话，这条集群行等于把凭据发出去裸跑
-        if (!masterUrl.startsWith("https://") || withoutTrailingSlash(masterUrl).equals(IN_CLUSTER_FALLBACK)) {
-            throw new IllegalArgumentException("kubeconfig 的 API Server 地址不可信：https 开头且不能是 "
-                + IN_CLUSTER_FALLBACK + "，实际读到 " + masterUrl);
+        // 下面两条判的是不同的事，消息要各说各的：一条是"缺 TLS"，一条是"这不是外部地址"
+        if (!masterUrl.startsWith("https://")) {
+            throw new IllegalArgumentException("API Server 地址必须走 https，当前是 " + masterUrl);
+        }
+        if (masterUrl.regionMatches(true, 0, IN_CLUSTER, 0, IN_CLUSTER.length())) {
+            throw new IllegalArgumentException("kubeconfig 的当前上下文没能解析出集群地址，"
+                + "fabric8 退回到了集群内部地址 " + masterUrl + "；检查 current-context 与 clusters 是否对得上");
         }
         return new KubeConfigView(masterUrl, config.getNamespace());
     }
@@ -51,15 +63,5 @@ public record KubeConfigView(String apiServerUrl, String namespace) {
      */
     public String namespaceOr(String fallback) {
         return namespace == null || namespace.isBlank() ? fallback : namespace;
-    }
-
-    /**
-     * fabric8 返回的地址带尾斜杠，比较兜底值时把它去掉，免得 {@code ...svc} 与 {@code ...svc/} 算两个。
-     *
-     * @param masterUrl 读到的地址
-     * @return 去掉一个尾斜杠后的地址
-     */
-    private static String withoutTrailingSlash(String masterUrl) {
-        return masterUrl.endsWith("/") ? masterUrl.substring(0, masterUrl.length() - 1) : masterUrl;
     }
 }

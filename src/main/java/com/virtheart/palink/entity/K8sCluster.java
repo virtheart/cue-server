@@ -1,6 +1,8 @@
 package com.virtheart.palink.entity;
 
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableLogic;
 import com.baomidou.mybatisplus.annotation.TableName;
@@ -28,6 +30,18 @@ public class K8sCluster {
 
     /** 业务码，创建后不可改。 */
     private String connCode;
+
+    /**
+     * 活行标记，数据库生成列，只读。
+     *
+     * <p>{@code uk_conn_code_active} 建在 (conn_code, conn_active_flag) 上：
+     * 未删的行同码只能有一条，逻辑删除后同一码可以再登记回来。
+     * 三种 NEVER 策略是必需而不是保险：这一列由 deleted 推导，写它 MySQL 直接拒。
+     */
+    @TableField(value = "conn_active_flag", insertStrategy = FieldStrategy.NEVER,
+        updateStrategy = FieldStrategy.NEVER, whereStrategy = FieldStrategy.NEVER)
+    @JsonIgnore
+    private Integer connActiveFlag;
 
     /** 展示名。 */
     private String displayName;
