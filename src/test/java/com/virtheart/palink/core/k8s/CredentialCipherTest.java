@@ -60,8 +60,10 @@ class CredentialCipherTest {
     void 主密钥不是32字节时拒绝构造() {
         String shortKey = Base64.getEncoder().encodeToString(new byte[16]);
 
+        // 断言长度专属文案，不能只断 "32"："未配置"那条消息里也有 openssl rand -base64 32 这个 32，
+        // 万一长度校验被并进"未配置"分支，只断 "32" 会因错误的原因通过。
         assertThatThrownBy(() -> cipher(shortKey)).isInstanceOf(IllegalStateException.class)
-            .hasMessageContaining("32");
+            .hasMessageContaining("解码后必须是 32 字节");
     }
 
     @Test
@@ -75,5 +77,17 @@ class CredentialCipherTest {
         CredentialCipher cipher = cipher(KEY_32);
 
         assertThatThrownBy(() -> cipher.decrypt("!!!not base64!!!")).isInstanceOf(CipherFailure.class);
+    }
+
+    /**
+     * 两个入口都不许冒裸 JDK 异常：调用方（Task 5 的客户端工厂）只 catch {@code CipherFailure}。
+     * 列是 NOT NULL 不等于 Java 值非 null——记录查不到、Task 4 的校验顺序变了，都能把 null 递进来。
+     */
+    @Test
+    void 入口传null时报包装异常而不是裸NPE与裸IllegalArgumentException() {
+        CredentialCipher cipher = cipher(KEY_32);
+
+        assertThatThrownBy(() -> cipher.decrypt(null)).isInstanceOf(CipherFailure.class);
+        assertThatThrownBy(() -> cipher.encrypt(null)).isInstanceOf(CipherFailure.class);
     }
 }

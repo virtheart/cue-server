@@ -71,10 +71,14 @@ public class CredentialCipher {
     /**
      * 加密。
      *
-     * @param plain 明文（kubeconfig 原文）
+     * @param plain 明文（kubeconfig 原文），不得为 null
      * @return {@code base64(iv || ct || tag)}
+     * @throws CipherFailure 明文为 null，或 JDK 的 AES/GCM provider 用不了（装配问题，不是数据问题）
      */
     public String encrypt(byte[] plain) {
+        if (plain == null) {
+            throw new CipherFailure(new IllegalArgumentException("明文为 null，无法加密"));
+        }
         byte[] iv = new byte[IV_BYTES];
         random.nextBytes(iv);
         try {
@@ -94,11 +98,15 @@ public class CredentialCipher {
     /**
      * 解密并校验认证标签。
      *
-     * @param cipherText {@link #encrypt(byte[])} 产出的串
+     * @param cipherText {@link #encrypt(byte[])} 产出的串，不得为 null
      * @return 明文
-     * @throws CipherFailure 密文被改写、base64 不合法、或密钥不匹配
+     * @throws CipherFailure 密文为 null、base64 不合法、长度装不下 IV 与认证标签（不足
+     *         {@code IV_BYTES + TAG_BITS/8} 字节）、密文被改写（认证标签对不上）、或密钥不匹配
      */
     public byte[] decrypt(String cipherText) {
+        if (cipherText == null) {
+            throw new CipherFailure(new IllegalArgumentException("密文为 null，无法解密"));
+        }
         byte[] raw;
         try {
             raw = Base64.getDecoder().decode(cipherText);
@@ -106,7 +114,7 @@ public class CredentialCipher {
         catch (IllegalArgumentException ex) {
             throw new CipherFailure(ex);
         }
-        if (raw.length <= IV_BYTES) {
+        if (raw.length < IV_BYTES + TAG_BITS / 8) {
             throw new CipherFailure(new IllegalArgumentException("密文长度不足，装不下 IV 与认证标签"));
         }
         try {
