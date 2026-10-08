@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -26,6 +27,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -42,8 +44,10 @@ import static org.mockito.Mockito.when;
  * 且 {@code stop_reason} 要留住原来那句（Task 13 已经把"建沙盒失败：…日志尾部=…"或调用方的停止原因
  * 写进去了），回收器只<b>往后追加</b>自己的那句话。
  *
- * <p>还有两条是这一层最容易写错的：单行失败不许中断整轮扫描（一个集群读不到不能把别的 Agent 也拖住），
+ * <p>还有三条是这一层最容易写错的：单行失败不许中断整轮扫描（一个集群读不到不能把别的 Agent 也拖住），
  * 以及<b>读不到集群时不许判丢失</b>（那会把好好跑着的沙盒收成 LOST——误杀一侧的错）。
+ * 第三条由 Ruling 57 补上：<b>删除之前按 id 重读这一行</b>——扫描交出的那份是旧快照，一行在扫描与删除
+ * 之间被顺延或被改走了状态时，这一轮整个不碰它（既不删容器也不写终态），宁可多等一轮也不写出假 LOST。
  *
  * <p>桩的形状：{@link Recorder} 把"回收器只该做的两件事"（删 Pod、问在不在）录下来，
  * 其余网关方法一律桩成当场炸——取日志、建 Pod 都不是这一层的活儿（同 SandboxLifecycleTest 的 M11 口径）。
@@ -62,6 +66,13 @@ class SandboxReaperTest {
 
     /** 失败路径本来就要打 warn/error；把这一层的日志收进内存而不是刷进裸跑输出（同 SandboxLifecycleTest）。 */
     private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
+
+    /**
+     * "账本里此刻有什么"（Ruling 57 的桩）：回收器删 Pod 之前会按 id 重读这一行，而 Mockito 对没桩过的
+     * 对象方法返回 null——那会被读成"行已经没了"，于是每条正常路径都变成"跳过本轮"。
+     * {@link #scanned} 把扫描交出去的那些行登记进来，重读就原样还回同一行（= 没人动过它）。
+     */
+    private final List<Sandbox> ledger = new ArrayList<>();
 
     private SandboxMapper mapper;
 
@@ -172,6 +183,11 @@ class SandboxReaperTest {
         // 实现会把 0 读成"这一行已被并发的另一方收掉"，于是每条正常路径都变成异常路径（同 SandboxLifecycleTest）。
         // 要演"抢输了"的测试在自己那条里覆写回 0。
         when(mapper.markTerminal(any(), anyString(), anyString())).thenReturn(1);
+        // Ruling 57：删除之前按 id 重读。默认把扫描交出去的那一行原样还回去（= 没人动过它），
+        // 要演"扫描与写之间被改走"的测试在自己那条里覆写 selectById。
+        when(mapper.selectById(any())).thenAnswer(invocation -> ledger.stream()
+            .filter(sandbox -> Objects.equals(sandbox.getId(), invocation.getArgument(0, Long.class)))
+            .findFirst().orElse(null));
     }
 
     @AfterEach
@@ -206,9 +222,45 @@ class SandboxReaperTest {
         return sandbox;
     }
 
+    /**
+     * 把扫描交出去的那些行登记进 {@link #ledger}，让 Ruling 57 那次重读问得到东西
+     * （默认还回<b>同一行</b> = "扫描之后没人动过它"，正是正常路径要的答复）。
+     *
+     * @param rows 这一类扫描的行
+     * @return 同一个列表，直接交给扫描的桩
+     */
+    private List<Sandbox> scanned(Sandbox... rows) {
+        ledger.addAll(List.of(rows));
+        return List.of(rows);
+    }
+
+    /**
+     * 重读时还回来的那一行"当下的样子"（Ruling 57）：只换 {@code state} 与 {@code expires_at}
+     * 这两列——正是 qualify 它进这一类扫描的那两列，其余字段照抄，好让断言只可能因为这两列而红。
+     *
+     * @param snapshot  扫描那一刻交给回收器的那一行
+     * @param state     现在的状态
+     * @param expiresAt 现在的回收时刻
+     * @return 另一份行
+     */
+    private static Sandbox rereadAs(Sandbox snapshot, String state, LocalDateTime expiresAt) {
+        Sandbox current = new Sandbox();
+        current.setId(snapshot.getId());
+        current.setAgentId(snapshot.getAgentId());
+        current.setConnCode(snapshot.getConnCode());
+        current.setNamespace(snapshot.getNamespace());
+        current.setPodName(snapshot.getPodName());
+        current.setPodUid(snapshot.getPodUid());
+        current.setStopReason(snapshot.getStopReason());
+        current.setCreateTime(snapshot.getCreateTime());
+        current.setState(state);
+        current.setExpiresAt(expiresAt);
+        return current;
+    }
+
     @Test
     void 过期的一律收掉并标LOST() {
-        when(mapper.selectExpired()).thenReturn(List.of(row(SandboxStates.RUNNING,
+        when(mapper.selectExpired()).thenReturn(scanned(row(SandboxStates.RUNNING,
             LocalDateTime.now().minusMinutes(1), 600)));
 
         reaper.sweep();
@@ -220,7 +272,7 @@ class SandboxReaperTest {
     @Test
     void 还没过期且集群里还在的不动() {
         gateway.gone = false;      // 集群里还在
-        when(mapper.selectActiveRunning()).thenReturn(List.of(
+        when(mapper.selectActiveRunning()).thenReturn(scanned(
             row(SandboxStates.RUNNING, LocalDateTime.now().plusMinutes(20), 60)));
 
         reaper.sweep();
@@ -237,7 +289,7 @@ class SandboxReaperTest {
     @Test
     void 账上RUNNING但集群里已经没了的标LOST() {
         gateway.gone = true;       // podGone 返回 true 才是"没了"
-        when(mapper.selectActiveRunning()).thenReturn(List.of(
+        when(mapper.selectActiveRunning()).thenReturn(scanned(
             row(SandboxStates.RUNNING, LocalDateTime.now().plusMinutes(20), 60)));
 
         reaper.sweep();
@@ -258,7 +310,7 @@ class SandboxReaperTest {
      */
     @Test
     void 卡在STARTING超过两份预算的标FAILED() {
-        when(mapper.selectStuck(anyLong())).thenReturn(List.of(row(SandboxStates.STARTING,
+        when(mapper.selectStuck(anyLong())).thenReturn(scanned(row(SandboxStates.STARTING,
             LocalDateTime.now().plusMinutes(20), DEFAULT_STUCK_THRESHOLD + 1)));   // 281 秒
 
         reaper.sweep();
@@ -271,7 +323,7 @@ class SandboxReaperTest {
     @Test
     void 删Pod抛异常也要把行收成终态() {
         gateway.failDelete = new IllegalStateException("集群不可达");
-        when(mapper.selectExpired()).thenReturn(List.of(row(SandboxStates.RUNNING,
+        when(mapper.selectExpired()).thenReturn(scanned(row(SandboxStates.RUNNING,
             LocalDateTime.now().minusMinutes(1), 600)));
 
         reaper.sweep();
@@ -285,7 +337,7 @@ class SandboxReaperTest {
         first.setId(1L);
         Sandbox second = row(SandboxStates.RUNNING, LocalDateTime.now().minusMinutes(1), 600);
         second.setId(2L);
-        when(mapper.selectExpired()).thenReturn(List.of(first, second));
+        when(mapper.selectExpired()).thenReturn(scanned(first, second));
         when(mapper.markTerminal(eq(1L), anyString(), anyString()))
             .thenThrow(new IllegalStateException("行一写不进去"));
 
@@ -305,7 +357,7 @@ class SandboxReaperTest {
      */
     @Test
     void RELEASING行下一轮就收并留住原来的停止原因() {
-        when(mapper.selectReleasing()).thenReturn(List.of(row(SandboxStates.RELEASING,
+        when(mapper.selectReleasing()).thenReturn(scanned(row(SandboxStates.RELEASING,
             LocalDateTime.now().plusSeconds(1800), 30, "建沙盒失败：等就绪超时；日志尾部=ModuleNotFoundError")));
 
         reaper.sweep();
@@ -326,7 +378,7 @@ class SandboxReaperTest {
     void RELEASING删不掉而对账说没了的照样收成RELEASED() {
         gateway.failDelete = new IllegalStateException("删除 Pod 失败：pods is forbidden");
         gateway.gone = true;
-        when(mapper.selectReleasing()).thenReturn(List.of(row(SandboxStates.RELEASING,
+        when(mapper.selectReleasing()).thenReturn(scanned(row(SandboxStates.RELEASING,
             LocalDateTime.now().plusSeconds(1800), 30, "任务结束")));
 
         reaper.sweep();
@@ -345,7 +397,7 @@ class SandboxReaperTest {
     void RELEASING删不掉而Pod还在时本轮不收下一轮再来() {
         gateway.failDelete = new IllegalStateException("集群不可达");
         gateway.gone = false;
-        when(mapper.selectReleasing()).thenReturn(List.of(row(SandboxStates.RELEASING,
+        when(mapper.selectReleasing()).thenReturn(scanned(row(SandboxStates.RELEASING,
             LocalDateTime.now().plusSeconds(1800), 30, "任务结束")));
 
         reaper.sweep();
@@ -360,7 +412,7 @@ class SandboxReaperTest {
     void RELEASING删除炸出Error时照样收口而不把Error抛出去() {
         gateway.failDeleteError = new NoClassDefFoundError("fabric8 的依赖不在类路径里");
         gateway.gone = true;      // 对账说没了，那就收
-        when(mapper.selectReleasing()).thenReturn(List.of(row(SandboxStates.RELEASING,
+        when(mapper.selectReleasing()).thenReturn(scanned(row(SandboxStates.RELEASING,
             LocalDateTime.now().plusSeconds(1800), 30, "")));
 
         reaper.sweep();
@@ -378,7 +430,7 @@ class SandboxReaperTest {
     void 集群读不到时不判丢失() {
         when(clusterReader.require("orbstack")).thenThrow(new IllegalStateException("集群 orbstack 不在表里"));
         gateway.gone = true;      // 就算假设有答复，也不许走到那一步
-        when(mapper.selectActiveRunning()).thenReturn(List.of(
+        when(mapper.selectActiveRunning()).thenReturn(scanned(
             row(SandboxStates.RUNNING, LocalDateTime.now().plusMinutes(20), 60)));
 
         reaper.sweep();
@@ -400,7 +452,7 @@ class SandboxReaperTest {
         Sandbox other = row(SandboxStates.RUNNING, LocalDateTime.now().minusMinutes(1), 600);
         other.setId(2L);
         other.setConnCode("good");
-        when(mapper.selectExpired()).thenReturn(List.of(brokenCluster, other));
+        when(mapper.selectExpired()).thenReturn(scanned(brokenCluster, other));
         K8sCluster good = new K8sCluster();
         good.setConnCode("good");
         when(clusterReader.require("good")).thenReturn(good);
@@ -418,7 +470,7 @@ class SandboxReaperTest {
      */
     @Test
     void 过期那一类也只追加不改写原来的停止原因() {
-        when(mapper.selectExpired()).thenReturn(List.of(row(SandboxStates.RUNNING,
+        when(mapper.selectExpired()).thenReturn(scanned(row(SandboxStates.RUNNING,
             LocalDateTime.now().minusMinutes(1), 600, "任务结束")));
 
         reaper.sweep();
@@ -429,14 +481,108 @@ class SandboxReaperTest {
     }
 
     /**
+     * Ruling 57（假 LOST 窗口）：{@code selectExpired} 交出这一行时它确实过了 {@code expires_at}，
+     * 而在回收器删 Pod <b>之前</b>，另一条线程的 {@code acquire} 把 {@code expires_at} 顺延到了将来——
+     * 此刻这一行是<b>活着而且正在被人用</b>的。
+     *
+     * <p>{@code markTerminal} 那道守卫只重assert"仍在非终态里"，<b>不</b>重assert"当初 qualify 它进这一类
+     * 扫描的条件"，所以光靠守卫会把一条活沙盒删掉容器再记成 LOST——而 spec 说的正是这一档比多等一轮更糟
+     * （LOST 之后没有任何东西能把那个容器再对上号）。修法按裁定：<b>删除之前按 id 重读</b>，
+     * {@code state} 或 {@code expires_at} 与扫描快照不一致就跳过本轮并记一行日志；不给回收器另造一条
+     * 带 {@code expires_at < NOW(3)} 的终态 UPDATE（那等于在 {@code markTerminal} 旁边放第二个真相）。
+     */
+    @Test
+    void 过期行在扫描后被顺延的跳过本轮既不删Pod也不写终态() {
+        Sandbox expired = row(SandboxStates.RUNNING, LocalDateTime.now().minusMinutes(1), 600);
+        scanned(expired);
+        when(mapper.selectExpired()).thenReturn(List.of(expired));
+        // 扫描之后、删除之前：一次 acquire 把这一行顺延到了将来
+        when(mapper.selectById(5L)).thenReturn(rereadAs(expired, SandboxStates.RUNNING,
+            LocalDateTime.now().plusMinutes(20)));
+
+        reaper.sweep();
+
+        assertThat(gateway.calls).as("跳过本轮 = 一次 Pod 都不许删（删掉的就是正在用的那个容器）").isEmpty();
+        verify(mapper, never()).markTerminal(any(), anyString(), anyString());
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text)
+            .as("跳过要说得出原因，否则运维只看见这一行莫名多活了一轮").contains("跳过")
+            .contains("id=5").contains("expires_at"));
+    }
+
+    /**
+     * Ruling 57 的另一侧：{@code expires_at} 没动而 {@code state} 被改走了（这里演调用方的
+     * {@code release()} 正好打上 RELEASING）。同一道重读守卫都挡得下来——"这一行还归不归本轮扫描管"
+     * 问的就是这两列，它们正是 {@code selectExpired} 的谓词。
+     */
+    @Test
+    void 过期行在扫描后被改走状态的同样跳过本轮() {
+        Sandbox expired = row(SandboxStates.RUNNING, LocalDateTime.now().minusMinutes(1), 600);
+        scanned(expired);
+        when(mapper.selectExpired()).thenReturn(List.of(expired));
+        when(mapper.selectById(5L)).thenReturn(rereadAs(expired, SandboxStates.RELEASING, expired.getExpiresAt()));
+
+        reaper.sweep();
+
+        assertThat(gateway.calls).as("正在被别人停的行不由这一类收").isEmpty();
+        verify(mapper, never()).markTerminal(any(), anyString(), anyString());
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text)
+            .contains("跳过").contains("id=5").contains("RELEASING"));
+    }
+
+    /**
+     * Ruling 57 同一道守卫在 {@code settleReleasing} 那一侧：RELEASING 行被改回 RUNNING
+     * （{@code transition} 不审查 {@code to}，{@code RELEASED→RUNNING} 那种复活它照样改得动，
+     * 见 {@code SandboxMapper} 的注释）。这一类原本"每轮即收"，而<b>此刻</b>那一行又归调用方用了——
+     * 照旧去删就是把正在跑的容器删掉。
+     */
+    @Test
+    void 正在通行在扫描后被改回RUNNING的跳过本轮不删那个容器() {
+        Sandbox releasing = row(SandboxStates.RELEASING, LocalDateTime.now().plusSeconds(1800), 30, "任务结束");
+        scanned(releasing);
+        when(mapper.selectReleasing()).thenReturn(List.of(releasing));
+        when(mapper.selectById(5L)).thenReturn(rereadAs(releasing, SandboxStates.RUNNING,
+            releasing.getExpiresAt()));
+
+        reaper.sweep();
+
+        assertThat(gateway.calls).as("行又归调用方用了：删掉的就是正在跑的那个容器").isEmpty();
+        verify(mapper, never()).markTerminal(any(), anyString(), anyString());
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text)
+            .contains("跳过").contains("id=5").contains("RUNNING"));
+    }
+
+    /**
+     * 重读问不到东西（行被逻辑删了、或那一趟读自己炸了）时同样<b>跳过</b>而不是照着旧快照收：
+     * 这一层"误杀比多等一轮贵"的口径（见 {@link #集群读不到时不判丢失()}）在这儿再走一遍。
+     */
+    @Test
+    void 重读问不到这一行时跳过本轮() {
+        Sandbox expired = row(SandboxStates.RUNNING, LocalDateTime.now().minusMinutes(1), 600);
+        scanned(expired);
+        when(mapper.selectExpired()).thenReturn(List.of(expired));
+        when(mapper.selectById(5L)).thenThrow(new IllegalStateException("cue_sandbox 连不上"));
+
+        reaper.sweep();
+
+        assertThat(gateway.calls).isEmpty();
+        verify(mapper, never()).markTerminal(any(), anyString(), anyString());
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text).contains("跳过").contains("id=5"));
+    }
+
+    /**
      * {@code stop_reason} 是 VARCHAR(512)，而 Task 13 写进去的那句最长 503：预算不够时回收器
-     * <b>既不追加也不截短</b>。留头截尾会精准切掉"；日志尾部=…"那一段（spec §6 点名要的正是它），
-     * 而回收器自己那句在成功那条 INFO 里还有一份——两边比较，丢自己的那句才是便宜的那一侧。
+     * <b>既不追加也不截短</b>——留头截尾会精准切掉"；日志尾部=…"那一段（spec §6 点名要的正是它），
+     * 而别人的证据一旦被截掉就再也拼不回来。
+     *
+     * <p>Ruling 58：但"不追加"不能就此了结。以前这一条的注释写着"回收器自己那句在成功那条 INFO 里还有
+     * 一份"，那句话是<b>假的</b>：{@code preserve} 放弃追加时 {@code stored == existing}，而成功那条 INFO
+     * 打的正是 {@code stored} —— 于是回收器那句结论既没进列也没进日志，运维两头都问不到。
+     * 现在放弃追加时单独记一条 WARN，点名是哪一行、丢了哪一句。
      */
     @Test
     void 原话占满预算时不追加也不截短() {
         String original = "建沙盒失败：等就绪超时；日志尾部=OOMKilled " + "x".repeat(455);
-        when(mapper.selectReleasing()).thenReturn(List.of(row(SandboxStates.RELEASING,
+        when(mapper.selectReleasing()).thenReturn(scanned(row(SandboxStates.RELEASING,
             LocalDateTime.now().plusSeconds(1800), 30, original)));
 
         reaper.sweep();
@@ -446,9 +592,9 @@ class SandboxReaperTest {
         assertThat(reason.getValue())
             .as("一个字都不许动：这一句的尾部就是证据")
             .isEqualTo(original);
-        assertThat(reason.getValue()).hasSizeLessThanOrEqualTo(512);
         assertThat(loggedMessages()).anySatisfy(text -> assertThat(text)
-            .as("回收器那句虽然没进列，日志里还有一份").contains("沙盒回收 id=5").contains("RELEASED"));
+            .as("Ruling 58：放弃追加时必须单独有一条 WARN——列里没有它，成功那条 INFO 打的也没进列的那份")
+            .contains("没进 stop_reason").contains("id=5").contains("兜底回收"));
     }
 
     /**
@@ -470,8 +616,9 @@ class SandboxReaperTest {
 
         assertThat(SandboxLifecycle.startingBudgetSeconds(new SandboxProperties()))
             .as("预算本身 = 120 + 15 + 5，不含 createPod 的往返").isEqualTo(DEFAULT_STARTING_BUDGET);
+        // 阈值就是实现传进 SQL 的那个参数：这里只钉"传的是两份预算"（本类常量再和自己比一次是恒真式，
+        // 复核采纳的 minor 1 已把它删掉），两侧都红得起来的是下面那两条
         verify(mapper).selectStuck(DEFAULT_STUCK_THRESHOLD);
-        assertThat(DEFAULT_STUCK_THRESHOLD).as("阈值必须是两份预算，少一份就会误杀慢而合法的建立").isEqualTo(280L);
     }
 
     /**
@@ -481,14 +628,20 @@ class SandboxReaperTest {
      * <p>桩按 SQL 的谓词写（{@code create_time < NOW(3) - INTERVAL ? SECOND}）：把两行按<b>实现传进来的
      * 那个秒数</b>过滤，于是"收不收"由实现算出的阈值决定，而不是由测试里写死的名单决定。
      * 把 ×2 因子删掉（阈值退回 140），第一行就会进名单，这条当场红。
+     *
+     * <p>两行各有各的 {@code pod_name}（复核采纳的 minor 2）：不然"没收的那行一次都不许删"只能靠
+     * <b>删除次数</b>证明，删掉哪个容器是问不出来的——同名时"删了卡住那行"和"删了还在建那行"绿得一模一样。
      */
     @Test
     void 合法窗口内的慢建立不收而过了两份预算的才收() {
         Sandbox slowButLegal = row(SandboxStates.STARTING,
             LocalDateTime.now().plusMinutes(30), DEFAULT_STARTING_BUDGET + 1);      // 141 秒：还在建
+        slowButLegal.setPodName("sbx-a3-s5-slow");
         Sandbox reallyStuck = row(SandboxStates.STARTING,
             LocalDateTime.now().plusMinutes(30), DEFAULT_STUCK_THRESHOLD + 1);      // 281 秒：建不动了
         reallyStuck.setId(6L);
+        reallyStuck.setPodName("sbx-a3-s6-stuck");
+        scanned(slowButLegal, reallyStuck);
         when(mapper.selectStuck(anyLong())).thenAnswer(invocation -> {
             long thresholdSeconds = invocation.getArgument(0, Long.class);
             LocalDateTime cutOff = LocalDateTime.now().minusSeconds(thresholdSeconds);
@@ -501,7 +654,8 @@ class SandboxReaperTest {
 
         verify(mapper, never()).markTerminal(eq(5L), anyString(), anyString());
         verify(mapper).markTerminal(eq(6L), eq(SandboxStates.FAILED), contains("STARTING 卡死"));
-        assertThat(gateway.calls).as("没收的行一次 Pod 都不许删").containsExactly("delete:sbx-a3-s5");
+        assertThat(gateway.calls).as("删的必须是卡住那一个容器，而还在建的那行一个都不许碰")
+            .containsExactly("delete:sbx-a3-s6-stuck");
     }
 
     /** 改配置就等于改阈值：这条钉住"数值来自 SandboxProperties"，而不是某个类里的一次加法。 */
@@ -515,29 +669,64 @@ class SandboxReaperTest {
     }
 
     /**
-     * 扫描顺序是"正在停"在前：一行 RELEASING 同时也在 TTL 之外时，先按 RELEASED 收口（保住原因），
-     * 而不是让过期那一轮拿着一份先取好的旧结果把它写成 LOST。
+     * 扫描顺序是"正在停 → 对账 → 过期 → 卡住"。
+     *
+     * <p>"正在停"排第一：一行 RELEASING 同时也在 TTL 之外时，先按 RELEASED 收口才留得住那一行原来的
+     * 停止原因，而不是让过期那一轮拿着一份先取好的旧结果把它写成 LOST。
+     *
+     * <p>"对账"排第二（复核采纳的 minor 3）：对账与过期<b>两类都写 LOST</b>，而后写的那一次
+     * {@code markTerminal} 在真库里落 0 行（{@code active_flag} 已经被第一次写拿走）——所以顺序决定了
+     * 哪一句留得下。既过期又被驱逐的一行，"不在集群里（驱逐/OOMKilled），pod_uid=…"比"超时未回收"
+     * 有信息量得多（后者把真实死因盖掉了），因此对账那一类必须先跑。
      */
     @Test
-    void 正在停那一类排在过期之前() {
+    void 扫描顺序是正在停对账过期卡住() {
         var order = inOrder(mapper);
-        when(mapper.selectReleasing()).thenReturn(List.of(row(SandboxStates.RELEASING,
+        when(mapper.selectReleasing()).thenReturn(scanned(row(SandboxStates.RELEASING,
             LocalDateTime.now().minusMinutes(1), 600, "")));
 
         reaper.sweep();
 
         order.verify(mapper).selectReleasing();
+        order.verify(mapper).selectActiveRunning();
         order.verify(mapper).selectExpired();
         order.verify(mapper).selectStuck(anyLong());
-        order.verify(mapper).selectActiveRunning();
         verify(mapper).markTerminal(eq(5L), eq(SandboxStates.RELEASED), anyString());
         verify(mapper, never()).markTerminal(any(), eq(SandboxStates.LOST), anyString());
+    }
+
+    /**
+     * 顺序里那一条的实际后果（复核采纳的 minor 3）：一行<b>既</b>在 TTL 之外<b>又</b>已经被驱逐时，
+     * 落进 {@code stop_reason} 的是对账那句（带 {@code pod_uid}，运维能上集群核对），不是"超时未回收"。
+     *
+     * <p>桩按真库的形状给：两类扫描交出的都是<b>扫描那一刻</b>的旧快照（所以两类都看见这一行），
+     * 而第二次 {@code markTerminal} 覆写成返回 0 行——那正是 {@code active_flag = 1} 在那一刻的作用
+     * （第一次写已经把行送进终态）。换句话说"谁先写"就是"谁留得下"。
+     */
+    @Test
+    void 既过期又被驱逐的那行留下的是对账那句而不是超时未回收() {
+        Sandbox swept = row(SandboxStates.RUNNING, LocalDateTime.now().minusMinutes(1), 600);
+        scanned(swept);                     // 账本里就这一行：重读时原样还回，两类都该收它
+        when(mapper.selectActiveRunning()).thenReturn(List.of(swept));
+        when(mapper.selectExpired()).thenReturn(List.of(swept));
+        gateway.gone = true;                              // 对账说：那个 Pod 已经不在集群里了
+        when(mapper.markTerminal(any(), anyString(), anyString())).thenReturn(1, 0);
+
+        reaper.sweep();
+
+        ArgumentCaptor<String> written = ArgumentCaptor.forClass(String.class);
+        verify(mapper, times(2)).markTerminal(eq(5L), eq(SandboxStates.LOST), written.capture());
+        assertThat(written.getAllValues().get(0))
+            .as("第一句才是落得下的那一句（第二次在真库里落 0 行）")
+            .contains("不在集群里").contains("pod_uid=uid-5");
+        assertThat(written.getAllValues().get(1)).contains("超时未回收");
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text).contains("影响 0 行"));
     }
 
     /** 一句都没有的 RELEASING 行（老数据）：终态原因不能是空串，得说清是谁收的。 */
     @Test
     void 原来的停止原因是空串时收口原因仍然说清来路() {
-        when(mapper.selectReleasing()).thenReturn(List.of(row(SandboxStates.RELEASING,
+        when(mapper.selectReleasing()).thenReturn(scanned(row(SandboxStates.RELEASING,
             LocalDateTime.now().plusSeconds(1800), 30, "")));
 
         reaper.sweep();
@@ -551,7 +740,7 @@ class SandboxReaperTest {
     @Test
     void 一条查询失败时其余三类照扫() {
         when(mapper.selectExpired()).thenThrow(new IllegalStateException("cue_sandbox 连不上"));
-        when(mapper.selectActiveRunning()).thenReturn(List.of(
+        when(mapper.selectActiveRunning()).thenReturn(scanned(
             row(SandboxStates.RUNNING, LocalDateTime.now().plusMinutes(20), 60)));
         gateway.gone = true;
 
@@ -570,6 +759,7 @@ class SandboxReaperTest {
         first.setId(1L);
         Sandbox third = row(SandboxStates.RUNNING, LocalDateTime.now().minusMinutes(1), 600);
         third.setId(3L);
+        scanned(first, third);              // null 那一行不进账本：它连 id 都没有，重读也无从问起
         when(mapper.selectExpired()).thenReturn(java.util.Arrays.asList(first, null, third));
 
         reaper.sweep();
@@ -584,7 +774,7 @@ class SandboxReaperTest {
      */
     @Test
     void 终态写不进去时日志要说清是额度还被占着而不是已经收完() {
-        when(mapper.selectExpired()).thenReturn(List.of(row(SandboxStates.RUNNING,
+        when(mapper.selectExpired()).thenReturn(scanned(row(SandboxStates.RUNNING,
             LocalDateTime.now().minusMinutes(1), 600)));
         when(mapper.markTerminal(any(), anyString(), anyString()))
             .thenThrow(new IllegalStateException("cue_sandbox 连不上"));
@@ -602,7 +792,7 @@ class SandboxReaperTest {
      */
     @Test
     void 终态那条写落下0行时不许记成自己收的() {
-        when(mapper.selectExpired()).thenReturn(List.of(row(SandboxStates.RUNNING,
+        when(mapper.selectExpired()).thenReturn(scanned(row(SandboxStates.RUNNING,
             LocalDateTime.now().minusMinutes(1), 600)));
         when(mapper.markTerminal(any(), anyString(), anyString())).thenReturn(0);
 

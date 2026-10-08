@@ -25,6 +25,12 @@ import java.util.List;
  * <p>四条扫描的口径与 {@code uk_agent_active} 是同一句话（都走生成列），所以"回收器看不看得见这一行"
  * 与"这一行还占不占着这个 Agent 的额度"永远一致；扫描<b>不带 LIMIT</b>是刻意的：
  * 少收一行就等于那个 Agent 永久拿不到沙盒，一轮扫完再由 {@code SandboxReaper} 逐条隔离失败。
+ *
+ * <p>扫描交出的是一份<b>快照</b>，不是"此刻还成立"的保证：{@code SandboxReaper} 在删 Pod 之前会按 id
+ * 重读一次（MyBatis-Plus 自带的 {@code selectById}，本接口<b>不</b>为它新增语句），
+ * {@code state} 或 {@code expires_at} 与快照不一致就本轮不碰那一行（Ruling 57）。
+ * 这里刻意<b>不</b>给回收器一条自带 {@code expires_at < NOW(3)} 的终态 UPDATE——那是在
+ * {@link #markTerminal} 旁边造第二个真相，还得让 Task 16 的在库断言多覆盖一条语句。
  */
 @Mapper
 public interface SandboxMapper extends MPJBaseMapper<Sandbox> {
@@ -100,7 +106,7 @@ public interface SandboxMapper extends MPJBaseMapper<Sandbox> {
      * @return 行列表
      */
     @Select("SELECT * FROM cue_sandbox WHERE active_flag = 1 AND expires_at < NOW(3)")
-    java.util.List<Sandbox> selectExpired();
+    List<Sandbox> selectExpired();
 
     /**
      * 占位/建 Pod 卡住超过阈值的行：真相是"起了个 RESERVED 而 Pod 永远没成功"。
@@ -123,7 +129,7 @@ public interface SandboxMapper extends MPJBaseMapper<Sandbox> {
      */
     @Select("SELECT * FROM cue_sandbox WHERE active_flag = 1 AND state IN ('RESERVED','STARTING') "
         + "AND create_time < NOW(3) - INTERVAL #{stuckThresholdSeconds} SECOND")
-    java.util.List<Sandbox> selectStuck(@Param("stuckThresholdSeconds") long stuckThresholdSeconds);
+    List<Sandbox> selectStuck(@Param("stuckThresholdSeconds") long stuckThresholdSeconds);
 
     /**
      * 状态 RUNNING 的行，供对账（集群里还在不在）。
@@ -131,7 +137,7 @@ public interface SandboxMapper extends MPJBaseMapper<Sandbox> {
      * @return 行列表
      */
     @Select("SELECT * FROM cue_sandbox WHERE active_flag = 1 AND state = 'RUNNING'")
-    java.util.List<Sandbox> selectActiveRunning();
+    List<Sandbox> selectActiveRunning();
 
     /**
      * 正在停的行（RELEASING）：每一轮都收，不看 {@code expires_at}。
@@ -143,7 +149,7 @@ public interface SandboxMapper extends MPJBaseMapper<Sandbox> {
      * @return 行列表
      */
     @Select("SELECT * FROM cue_sandbox WHERE active_flag = 1 AND state = 'RELEASING'")
-    java.util.List<Sandbox> selectReleasing();
+    List<Sandbox> selectReleasing();
 
     /**
      * 非终态沙盒按状态分组计数（回收器与观测用）。

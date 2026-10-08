@@ -868,6 +868,36 @@ class SandboxLifecycleTest {
     }
 
     /**
+     * Ruling 56（Ruling 55 没落地的那一条）：{@code settleFailed} 里 {@code markTerminal} 那道守卫
+     * 仍只接 {@code RuntimeException}，而它<b>不在任何清单上</b>——本类注释已经把"收尾路径上没有任何
+     * 一次调用被允许换掉调用方正在抛的那个异常"写成全类规则，这一处却还在规则外面。
+     * 缺的那一半是真形态：MyBatis 的语句完全可能在<b>类加载</b>上炸（驱动/插件缺类、
+     * {@code ExceptionInInitializerError}，本计划已在 Task 12/13 见过），而从 {@code start()} 的
+     * {@code catch (RuntimeException)} 块里再炸出一个 Error 是<b>不会</b>被同一个 try 的
+     * {@code catch (Error)} 接住的——它直接把 {@code acquire} 对外唯一的异常类型换了个没人接的。
+     */
+    @Test
+    void FAILED收尾打终态炸出Error时也不许顶掉原始失败() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        gateway.failReady = new SandboxUnavailableException(SandboxFailureException.Reason.HEALTHZ_NOT_READY,
+            "Pod ready 但 /healthz 不达标；日志尾部=ModuleNotFoundError");
+        when(mapper.markTerminal(any(), eq(SandboxStates.FAILED), anyString()))
+            .thenThrow(new ExceptionInInitializerError("第二个 Error：打终态时类初始化又失败"));
+
+        Throwable thrown = catchThrowable(() -> lifecycle.acquire(3L, 1L, 7L));
+
+        assertThat(thrown).as("调用方拿到的还是沙箱级那一句、里面带着原始失败，不是打终态侧那个 Error")
+            .isInstanceOf(SandboxUnavailableException.class)
+            .hasMessageContaining("ModuleNotFoundError");
+        // guard 接住 Error 不等于收口成功：那一行还留在非终态里，只有下一轮/回收器能救，日志必须说清
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text)
+            .contains("没能打上 FAILED").contains("uk_agent_active"));
+        assertThat(gateway.deleted).as("打终态炸了不等于不再尽力删半成品")
+            .singleElement().satisfies(handle -> assertThat(handle.podName())
+                .isEqualTo(harness.insertedPodNames.get(0)));
+    }
+
+    /**
      * Ruling 51（同一个洞的第二处）：{@link #结果未知收尾时删除再炸出Error也不许顶掉原始Error} 补的是
      * {@code settleReleasing} 里那次删除，而 <b>{@code settleFailed} 里删半成品那一步</b>只接
      * {@code RuntimeException}。这一档的原始异常是 {@code waitReady} 那一条（Pod 确实存在、按 §6 打 FAILED），
@@ -1040,6 +1070,65 @@ class SandboxLifecycleTest {
 
         assertThat(gateway.calls).contains("delete");
         assertThat(sandbox.getState()).as("库里那一行还是非终态，内存里不许说成已释放")
+            .isEqualTo(SandboxStates.RELEASING);
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text)
+            .contains("没能打上 RELEASED").contains("uk_agent_active"));
+    }
+
+    /**
+     * Ruling 56（Ruling 55 欠的那两条，第一条）：{@code release()} 里 {@code transition} 那道守卫仍只接
+     * {@code RuntimeException}。{@link #release里transition抛出的数据库异常不许从finally里抛出去()}
+     * 演的是 Spring 那一档，而 Ruling 40 说的"四条写一个都不许外抛"缺的是 {@code Error} 那一半：
+     * MyBatis 语句自己炸在类加载上（缺类、{@code ExceptionInInitializerError}）时，它从调用方的
+     * {@code finally} 里逃出去，换掉的正是调用方要报的那个原始异常。
+     */
+    @Test
+    void release里transition守卫炸出Error时不许顶掉调用方finally里那个异常() {
+        when(mapper.transition(any(), anyString(), anyString(), anyString()))
+            .thenThrow(new ExceptionInInitializerError("第二个 Error：那一跳自己炸缺类"));
+        Sandbox sandbox = existing(SandboxStates.RUNNING);
+        IllegalStateException original = new IllegalStateException("任务失败的真实原因");
+
+        Throwable thrown = catchThrowable(() -> {
+            try {
+                throw original;
+            }
+            finally {
+                lifecycle.release(sandbox, "任务结束");
+            }
+        });
+
+        assertThat(thrown).as("收尾路径上没有任何一次调用被允许换掉调用方要抛的那个异常").isSameAs(original);
+        // 接住 Error 不等于就地停下：没打上 RELEASING 也照样删 Pod、照样打终态（口径同 Ruling 51 那三处）
+        assertThat(gateway.calls).contains("delete");
+        verify(mapper).markTerminal(5L, SandboxStates.RELEASED, "任务结束");
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text).contains("没能转成 RELEASING"));
+    }
+
+    /**
+     * Ruling 56（Ruling 55 欠的那两条，第二条）：{@code release()} 里 {@code markTerminal} 那道守卫同理。
+     * 这一档比 {@code transition} 那一档更糟——库里那一行还留在非终态里占住 {@code uk_agent_active}，
+     * 而此刻 {@code release()} 是调用方 {@code finally} 里最后一步：让 Error 逃出去，运维拿到的栈指向缺类，
+     * 真正坏掉的那一次任务失败被整个替掉，而这个 Agent 还要被卡到兜底回收为止。
+     */
+    @Test
+    void release里markTerminal守卫炸出Error时不许顶掉调用方finally里那个异常() {
+        when(mapper.markTerminal(any(), anyString(), anyString()))
+            .thenThrow(new NoClassDefFoundError("第二个 Error：打终态时缺类"));
+        Sandbox sandbox = existing(SandboxStates.RUNNING);
+        IllegalStateException original = new IllegalStateException("任务失败的真实原因");
+
+        Throwable thrown = catchThrowable(() -> {
+            try {
+                throw original;
+            }
+            finally {
+                lifecycle.release(sandbox, "任务结束");
+            }
+        });
+
+        assertThat(thrown).as("四条写一个都不许外抛，缺的就是这一半").isSameAs(original);
+        assertThat(sandbox.getState()).as("终态没落库，内存里不许说成 RELEASED")
             .isEqualTo(SandboxStates.RELEASING);
         assertThat(loggedMessages()).anySatisfy(text -> assertThat(text)
             .contains("没能打上 RELEASED").contains("uk_agent_active"));

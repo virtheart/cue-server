@@ -52,16 +52,18 @@ import java.util.Objects;
  * 写库自己失败都要单独记一条 ERROR，因为那意味着这个 Agent 被卡死了）。
  *
  * <p><b>收尾路径上没有任何一次调用被允许换掉调用方正在抛的那个异常</b>（Ruling 34 定的口径，
- * Ruling 45② 与 Ruling 51 逐处补齐这一层的其余站点）。这条规则管的是 best-effort 的清理调用：
- * {@code release()} 里那次删除、{@code settleFailed} 里删半成品那次、{@code settleReleasing} 里
- * "RELEASING 那一跳"和它后面那次删除——四处全都接 {@code Throwable} 而不是 {@code RuntimeException}。
+ * Ruling 45②、Ruling 51 与 Ruling 56 逐处补齐，<b>并到全类为止</b>）。这条规则管的是所有 best-effort 的
+ * 收尾调用——删 Pod、半成品删除、"RELEASING 那一跳"、以及<b>账本那几条守卫式写</b>
+ * （{@code transition}、{@code markTerminal}）：这一层里<b>每一处</b> catch 的都是 {@code Throwable}
+ * 而不是 {@code RuntimeException}，不留"还剩几处没并进来"这种清单，因为清单一旦被当作规则本身，
+ * 下一处新写的守卫就会照着漏掉的那一半长出来。
  * 差别不是形式：清理动作自己抛出 {@code Error}（缺类、{@code ExceptionInInitializerError}，
  * 本计划已在 Task 12/13 见过真实形态）时，{@code catch (RuntimeException)} 放它逃出去，
- * 运维拿到的栈就指向"删除/那一跳没成"，而真正坏掉的是创建或等就绪那一段；调用方在 {@code finally} 里
- * 更糟——原始异常被整个替掉。这几处的处置都一样：记一条日志，然后继续收尾。
- * （<b>还没并到这条口径的两处</b>：{@code release()} 里那两条账本写的 guard 仍只接
- * {@code RuntimeException}，Ruling 40 说的"四条写一个都不许外抛"因此也缺 {@code Error} 那一半——
- * 已记给下一轮裁定，本轮按 Ruling 51 的清单只动清理调用。）
+ * 运维拿到的栈就指向"删除/那一跳/那一条写没成"，而真正坏掉的是创建或等就绪那一段；调用方在 {@code finally} 里
+ * 更糟——原始异常被整个替掉。每一处的处置都一样：记一条日志，然后继续收尾。
+ * Ruling 56 特别点名那两条<b>账本</b>守卫（{@code release()} 里的 {@code transition} 与
+ * {@code markTerminal}）和 {@code settleFailed()} 里的 {@code markTerminal}：只接 {@code RuntimeException}
+ * 时 Ruling 40 那句"四条写一个都不许外抛"缺的就是 {@code Error} 那一半。
  *
  * <p><b>状态迁移全部走带前置条件的 {@code transition(id, from, to, …)}</b>，返回 0 就是
  * "被并发改走了"（回收器或另一个请求），当场不接管。{@code renewExpiresAt} 与
@@ -84,8 +86,18 @@ import java.util.Objects;
 @Component
 public class SandboxLifecycle {
 
-    /** {@code cue_sandbox.stop_reason} 是 VARCHAR(512)，留 12 个字符余量（超长由 MySQL 直接拒）。 */
-    private static final int STOP_REASON_LIMIT = 500;
+    /**
+     * {@code cue_sandbox.stop_reason} 的写入预算，<b>本包唯一一处</b>（复核采纳的 minor 6：先前
+     * {@code SandboxLifecycle} 与 {@code SandboxReaper} 各写了一份 500，两边"装不装得下"的判据
+     * 从此可以各改各的）。
+     *
+     * <p>500 而不是列宽 512（{@code cue_sandbox.sql} 的 {@code VARCHAR(512)}）是留给截断标记的预算：
+     * {@link StrUtil#maxLength} 超长时截到 {@code length - 3} 再补三个点的 {@code "..."}，
+     * 而 {@link #keepTail} 自己那句用的是一个字符的 {@link #ELLIPSIS}——两条都算进这 500 之后
+     * 仍然稳稳留在列宽之内。超出的代价不是截短而是 MySQL 直接拒掉那条写，而那一写正是"把额度还回来"
+     * 那一步（{@code uk_agent_active}），不能让它失败。
+     */
+    static final int STOP_REASON_LIMIT = 500;
 
     /** 截断时用来标"中间被切掉了"的那一位；它占预算，所以要先算进 {@link #STOP_REASON_LIMIT}。 */
     private static final String ELLIPSIS = "…";
@@ -258,7 +270,10 @@ public class SandboxLifecycle {
      *
      * <p>这个方法跑在调用方的 {@code finally} 里，因此<b>四条写一个都不许外抛</b>（Ruling 40）：
      * {@code transition}、{@code deletePod}、{@code markTerminal} 各自就地 catch 住记日志——
-     * 顶掉真正的失败原因比留下一条没收干净的行更糟。前两条（迁移与删除）失败只记 warn：
+     * 顶掉真正的失败原因比留下一条没收干净的行更糟。三处 catch 的级别都是 {@code Throwable}
+     * 而<b>不是</b> {@code RuntimeException}（Ruling 56 补的就是那两条账本守卫缺的 {@code Error} 那一半：
+     * 缺类、{@code ExceptionInInitializerError} 从 {@code finally} 里逃出去会整个换掉调用方要抛的那个异常）。
+     * 前两条（迁移与删除）失败只记 warn：
      * 库里那一行要么已被并发改走、要么交给回收器收；{@code markTerminal} 失败记 <b>ERROR</b>，
      * 因为那一行此时<b>还留在非终态里占住 {@code uk_agent_active}</b>，只有回收器能放它走。
      *
@@ -292,9 +307,12 @@ public class SandboxLifecycle {
                 sandbox.setState(SandboxStates.RELEASING);
             }
         }
-        catch (RuntimeException ex) {
-            // Ruling 40：这一条写失败也不许从调用方的 finally 里逃出去。没打上 RELEASING 就不要
-            // 在内存里假装打上了（那一行还是 RUNNING，而回收器照 expires_at 收它，行为是对的）。
+        catch (Throwable ex) {
+            // Ruling 40 + Ruling 56：这一条写失败也不许从调用方的 finally 里逃出去，而且接的级别是
+            // Throwable——MyBatis 语句自己炸在类加载上（缺类、ExceptionInInitializerError）时，
+            // RuntimeException 那一档放它逃出去，换掉的正是调用方要报的那个原始异常。
+            // 没打上 RELEASING 就不要在内存里假装打上了（那一行还是 RUNNING，而回收器照 expires_at 收它，
+            // 行为是对的）。
             log.warn("沙盒 {} 没能转成 RELEASING（库里那行仍按 {} 计），仍继续删 Pod", sandbox.getId(),
                 sandbox.getState(), ex);
         }
@@ -311,9 +329,10 @@ public class SandboxLifecycle {
         try {
             settled = sandboxMapper.markTerminal(sandbox.getId(), SandboxStates.RELEASED, stopReason);
         }
-        catch (RuntimeException ex) {
-            // 这一档是本方法唯一真正糟糕的出口：行还活着、Pod 已经删了（或没删成），
+        catch (Throwable ex) {
+            // Ruling 40 + Ruling 56：这一档是本方法唯一真正糟糕的出口：行还活着、Pod 已经删了（或没删成），
             // 而 uk_agent_active 还被它占着——只有回收器能放这个 Agent 走，所以必须记 ERROR。
+            // 接 Throwable 而不是 RuntimeException：这条写逃出去的 Error 会从调用方的 finally 里顶掉原始失败。
             log.error("沙盒 {} 没能打上 RELEASED：这一行还留在非终态里占住 uk_agent_active，"
                 + "Agent {} 会被卡到兜底回收为止", sandbox.getId(), sandbox.getAgentId(), ex);
             return;
@@ -504,6 +523,11 @@ public class SandboxLifecycle {
      * <p>顺序是先记账本再删容器：账本才是分配器，早一秒把额度还回去，这个 Agent 就早一秒能重试；
      * 删除失败只影响节点上的实际占用，而那个 Pod 带着 {@code activeDeadlineSeconds}，最终自己会没。
      *
+     * <p>打上 FAILED 那一步的守卫接 {@code Throwable}（Ruling 56）：MyBatis 的语句完全可能在<b>类加载</b>上炸，
+     * 那一档是 {@code Error}，而本方法跑在 {@code start()} 的 {@code catch} 块里——同一个 {@code try} 的另一条
+     * {@code catch (Error)} 不会再接管它，让它逃出去就等于把 {@code acquire} 对外唯一那个异常类型换成
+     * 一个没人接的（口径同类注释那条全类规则，与 {@code release()} 里那两条账本守卫同一处补齐）。
+     *
      * @param sandbox 已经插进去的那一行
      * @param handle  已经建出来的 Pod；createPod 就失败时为 null
      * @param ex      失败原因
@@ -518,8 +542,9 @@ public class SandboxLifecycle {
         try {
             settled = sandboxMapper.markTerminal(sandbox.getId(), SandboxStates.FAILED, reason);
         }
-        catch (RuntimeException exWhile) {
-            // Ruling 40：这里也一样——本层的失败出口不许变成"行还留在非终态里而只有日志能证明我们试过"
+        catch (Throwable exWhile) {
+            // Ruling 40 + Ruling 56：这里也一样——本层的失败出口不许变成"行还留在非终态里而只有日志能证明
+            // 我们试过"。级别必须是 Throwable：这条写炸出的 Error 会顶掉 start() 承诺原样抛出的那个原始失败
             log.error("沙盒 {} 没能打上 FAILED：这一行还留在非终态里占住 uk_agent_active，"
                 + "Agent {} 会被卡到兜底回收为止", sandbox.getId(), sandbox.getAgentId(), exWhile);
             settled = null;
