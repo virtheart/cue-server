@@ -5,6 +5,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import cn.hutool.json.JSONUtil;
 import com.virtheart.palink.core.sandbox.ExecResult;
+import com.virtheart.palink.core.sandbox.SandboxGateway.FileContent;
 import com.virtheart.palink.core.sandbox.SandboxLifecycle;
 import com.virtheart.palink.core.sandbox.SandboxStates;
 import com.virtheart.palink.entity.Agent;
@@ -33,6 +34,9 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -161,6 +165,37 @@ class SandboxToolLoopTest {
         }
     }
 
+    /** 一轮里发两次 sandbox_read_file（两个不同路径）再收尾的脚本化模型：验"这对 safe 读只取一次沙盒"。 */
+    private static final class TwoReadsModel implements Model {
+
+        final AtomicInteger calls = new AtomicInteger();
+
+        @Override
+        public Flux<ChatResponse> stream(List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            if (calls.incrementAndGet() == 1) {
+                List<ContentBlock> uses = List.of(read("call-1", "a.txt"), read("call-2", "b.txt"));
+                return Flux.just(ChatResponse.builder()
+                    .id("r1").content(uses).finishReason("tool_calls").build());
+            }
+            return Flux.just(ChatResponse.builder()
+                .id("r2")
+                .content(List.of(TextBlock.builder().text("两份都读了").build()))
+                .finishReason("stop").build());
+        }
+
+        /** content 是入参的 JSON 文本：框架执行工具前校验的是它，不是 input（见类注释第 1 条）。 */
+        private static ContentBlock read(String id, String path) {
+            Map<String, Object> args = Map.of("path", path);
+            return ToolUseBlock.builder().id(id).name("sandbox_read_file")
+                .input(args).content(JSONUtil.toJsonStr(args)).build();
+        }
+
+        @Override
+        public String getModelName() {
+            return "two-reads";
+        }
+    }
+
     /** 只发正文、从不发起 tool_use 的脚本化模型：验"这一轮没碰工具就一次都不取沙盒"。 */
     private static final class ChatOnlyModel implements Model {
 
@@ -275,6 +310,53 @@ class SandboxToolLoopTest {
         // 行被回收器收走时下一次调用会在轮中悄悄重建 Pod。
         verify(lifecycle, times(1)).acquire(anyLong(), anyLong(), anyLong());
         verify(lifecycle, times(2)).exec(any(Sandbox.class), anyString(), any());
+    }
+
+    @Test
+    void 一轮里两次读文件只取一次沙盒且串行执行() {
+        SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
+        when(lifecycle.acquire(anyLong(), anyLong(), anyLong())).thenReturn(running());
+        CountDownLatch secondRead = new CountDownLatch(1);
+        AtomicBoolean overlapped = new AtomicBoolean();
+        when(lifecycle.readFile(any(Sandbox.class), anyString())).thenAnswer(invocation -> {
+            if ("a.txt".equals(invocation.getArgument(1, String.class))) {
+                // 探"这对 concurrencySafe 读有没有被框架并排调度"：并发时第二条几乎立刻就到
+                // （countDown），串行（Ruling 64 在工厂里定下的形状）时它根本来不了，等满上限继续——
+                // true 就是"两条被 Flux.mergeSequential 并排跑了"的铁证。
+                overlapped.set(secondRead.await(1, TimeUnit.SECONDS));
+            }
+            else {
+                secondRead.countDown();
+            }
+            return new FileContent("ok", false);
+        });
+
+        Toolkit toolkit = new SandboxToolFactory(lifecycle)
+            .forTask(agent(), new SandboxCallContext(3L, 1L, 7L, "665f0c"));
+        try (ReActAgent reactAgent = ReActAgent.builder()
+            .name("palink-agent-3")
+            .sysPrompt("你是个爱动手的智能体。")
+            .model(new TwoReadsModel())
+            .toolkit(toolkit)
+            .maxIters(4)
+            .defaultSessionId("665f0c")
+            .stateStore(new InMemoryAgentStateStore())
+            .build()) {
+
+            Msg reply = reactAgent.call(
+                List.of(Msg.builder().role(MsgRole.USER).textContent("读两份文件").build()),
+                RuntimeContext.builder().sessionId("665f0c").userId("1").build())
+                .block(Duration.ofSeconds(30));
+
+            assertThat(reply.getTextContent()).contains("两份都读了");
+        }
+
+        // 两条读重叠执行 = 把 Ruling 61 要关的洞开回来（重复 acquire、行被收走后轮中重建 Pod）：
+        // 沙盒是串行执行环境，工厂建的 Toolkit 必须 parallel(false)（Ruling 64 的根因处）
+        assertThat(overlapped.get()).as("两次 sandbox_read_file 被并排调用了：Toolkit 的 parallel(false) 丢了").isFalse();
+        // 一对读、一次 acquire：同一轮复用同一行（Ruling 61），串行形状也覆盖到
+        verify(lifecycle, times(1)).acquire(anyLong(), anyLong(), anyLong());
+        verify(lifecycle, times(2)).readFile(any(Sandbox.class), anyString());
     }
 
     @Test

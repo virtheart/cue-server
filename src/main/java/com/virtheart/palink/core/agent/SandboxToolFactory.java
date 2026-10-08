@@ -3,6 +3,7 @@ package com.virtheart.palink.core.agent;
 import com.virtheart.palink.core.sandbox.SandboxLifecycle;
 import com.virtheart.palink.entity.Agent;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.tool.ToolkitConfig;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
@@ -35,7 +36,10 @@ public class SandboxToolFactory {
         List<String> visible = TOOL_NAMES.stream()
             .filter(name -> AgentToolPolicy.allowed(agent, name))
             .toList();
-        Toolkit toolkit = new Toolkit();
+        // 串行执行（Ruling 64）：ToolkitConfig.parallel 默认 true，一整批 concurrencySafe 的读工具
+        // 会被 Flux.mergeSequential 并排跑——沙盒本来就是串行执行环境，并发只会带来两类坏账：
+        // 重复 acquire，以及两条 exec 撞容器的 busy 锁（4xx）。并行在这里没有任何收益。
+        Toolkit toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
         toolkit.registerTool(new SandboxTools(lifecycle, context, visible));
         // registerTool 会把对象上所有 @Tool 方法都登记，白名单只能登记完再摘：
         // 挡不住 schema 的"过滤"等于没过滤——模型会去调一个本不该有的工具，然后拿到 TOOL_NOT_REGISTERED

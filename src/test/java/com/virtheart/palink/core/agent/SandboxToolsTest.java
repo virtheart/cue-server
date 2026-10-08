@@ -34,6 +34,10 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -248,6 +252,87 @@ class SandboxToolsTest {
 
         // 首次调用才 acquire、整轮复用同一行（Ruling 61）：逐调用 acquire 的写法在这一条上会红成 2 次
         verify(lifecycle, times(1)).acquire(anyLong(), anyLong(), anyLong());
+    }
+
+    @Test
+    void 两个线程同时读文件时沙盒也只取一次() throws Exception {
+        SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
+        AtomicInteger acquires = new AtomicInteger();
+        CountDownLatch firstInside = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        when(lifecycle.acquire(anyLong(), anyLong(), anyLong())).thenAnswer(invocation -> {
+            if (acquires.incrementAndGet() == 1) {
+                firstInside.countDown();
+                releaseFirst.await(10, TimeUnit.SECONDS);
+            }
+            return running();
+        });
+        when(lifecycle.readFile(any(Sandbox.class), anyString())).thenReturn(new FileContent("ok", false));
+        SandboxTools tools = new SandboxTools(lifecycle,
+            new SandboxCallContext(3L, 1L, 7L, "665f0c"), ALL);
+
+        // 复现框架的默认形状：ToolkitConfig.parallel 默认为 true（2.0.3 源码实测），一整批
+        // concurrencySafe 的读工具会被 Flux.mergeSequential 并排跑。这里不靠框架调度，直接让两个
+        // 线程压 sandbox() 的 check-then-set——同一扇竞态窗口，但闸门能确定地摆出来。
+        AtomicReference<String> firstResult = new AtomicReference<>();
+        AtomicReference<String> secondResult = new AtomicReference<>();
+        Thread first = new Thread(() -> firstResult.set(tools.readFile("a.txt")), "sandbox-read-a");
+        Thread second = new Thread(() -> secondResult.set(tools.readFile("b.txt")), "sandbox-read-b");
+        try {
+            first.start();
+            assertThat(firstInside.await(10, TimeUnit.SECONDS)).isTrue();
+            second.start();
+            // 等"证据"不等"时间"：坏版（无同步）的证据 = 第二线程也进了 acquire（计数到 2）；
+            // 好版（Ruling 64 的双重检查）的证据 = 它被挡在临界区外（BLOCKED——第一线程停在
+            // acquire 里全程握着监视器）。两者都是必达状态；上限只为兜住"构造错了"，不参与胜负。
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (acquires.get() < 2 && second.getState() != Thread.State.BLOCKED) {
+                if (System.nanoTime() > deadline) {
+                    throw new AssertionError("第二线程既没进 acquire 也没卡在临界区，测试构造有问题");
+                }
+                Thread.onSpinWait();
+            }
+            releaseFirst.countDown();
+            first.join(10_000);
+            second.join(10_000);
+            assertThat(first.isAlive()).as("第一个读没跑完").isFalse();
+            assertThat(second.isAlive()).as("第二个读没跑完").isFalse();
+        }
+        finally {
+            releaseFirst.countDown();
+        }
+        assertThat(payload(firstResult.get()).getBool("ok")).isTrue();
+        assertThat(payload(secondResult.get()).getBool("ok")).isTrue();
+
+        // 同一实例、同一轮里的两个并发读只许取一次沙盒：首次才 acquire、整轮复用（Ruling 61）。
+        // 缓存的正确性不许依赖调用方的 Toolkit 配置（Ruling 64 的兜底）——无同步的写法在这里红成 2 次
+        verify(lifecycle, times(1)).acquire(anyLong(), anyLong(), anyLong());
+    }
+
+    @Test
+    void acquire失败之后的调用复用同一条失败不再取一次() {
+        SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
+        when(lifecycle.acquire(anyLong(), anyLong(), anyLong())).thenThrow(
+            new SandboxUnavailableException("沙盒 9 已被并发改走（回收器或另一个请求），本次不复用；请稍后重试"));
+        SandboxTools tools = new SandboxTools(lifecycle,
+            new SandboxCallContext(3L, 1L, 7L, "665f0c"), ALL);
+
+        JSONObject first = JSONUtil.parseObj(tools.readFile("a.txt"));
+        assertThat(first.getBool("ok")).isFalse();
+        assertThat(first.getStr("reason")).isEqualTo("SANDBOX_UNAVAILABLE");
+        // LIFECYCLE_REFUSAL 的模型措辞原样保留：不新造档位，也不落成 TOOL_ERROR
+        assertThat(first.getStr("detail")).contains("回收器或另一个请求");
+        assertThat(first.getStr("detail")).contains("稍后再试");
+
+        JSONObject second = JSONUtil.parseObj(tools.readFile("b.txt"));
+        assertThat(second.getBool("ok")).isFalse();
+        assertThat(second.getStr("reason")).isEqualTo("SANDBOX_UNAVAILABLE");
+        assertThat(second.getStr("detail")).contains("回收器或另一个请求");
+
+        // 失败的那一次也要缓存（Ruling 64 的 adopted minor）：整轮复用同一条失败，
+        // 第二次调用不许再试 acquire——重试成功就等于在轮中悄悄重建了一个 Pod
+        verify(lifecycle, times(1)).acquire(anyLong(), anyLong(), anyLong());
+        verify(lifecycle, never()).readFile(any(Sandbox.class), anyString());
     }
 
     @Test

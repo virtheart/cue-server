@@ -20,7 +20,7 @@ import java.util.function.Supplier;
 
 /**
  * 沙盒的四个工具。每个任务实例化一个（ctx 在构造里），实例本身不跨任务共享；
- * 沙盒行是懒取的、缓存在这个实例里（Ruling 61）。
+ * 沙盒行是懒取的、缓存在这个实例里，缓存自身的线程安全不依赖调用方的 Toolkit 配置（Ruling 61/64）。
  *
  * <p>参数一律扁平 {@code @ToolParam}——这不是风格问题：无注解的 POJO 参数推出来的 schema 是
  * {@code properties={}}，模型只能调不能传参（探针实测结论）。
@@ -75,8 +75,17 @@ public class SandboxTools {
     /**
      * 本轮取到的沙盒行：首次工具调用才 acquire，之后整轮复用同一行（Ruling 61）。
      * 每个任务一个 SandboxTools 实例，这个字段就属于这一轮，不跨任务也不被别的实例看到。
+     *
+     * <p>volatile + 同步块的双重检查（Ruling 64）：框架默认会把 concurrencySafe 的读工具并排跑，
+     * 缓存的正确性不许依赖调用方的 Toolkit 配置（工厂建的 Toolkit 已串行，这里是兜底）。
      */
-    private Sandbox sandbox;
+    private volatile Sandbox sandbox;
+
+    /**
+     * 本轮 acquire 失败过的那一条（Ruling 64 的 adopted minor）：首次失败就记住，
+     * 后续调用复用同一条失败、不再试 acquire——一次瞬时失败后重试成功，等于在轮中悄悄重建了 Pod。
+     */
+    private volatile SandboxUnavailableException acquireFailure;
 
     public SandboxTools(SandboxLifecycle lifecycle, SandboxCallContext context, List<String> toolNames) {
         this.lifecycle = lifecycle;
@@ -195,13 +204,39 @@ public class SandboxTools {
      * "这一轮没沙盒了"仍由 {@link #guard} 如实报成沙盒级失败喂回模型（只上报、不重建），
      * 重建留给下一个任务。
      *
+     * <p>缓存本身用 volatile + 同步块做双重检查（Ruling 64）：读工具是 {@code concurrencySafe}，
+     * 框架默认会把一轮里的多条读并排跑，无保护的 check-then-set 会让它们各 acquire 一次。
+     * 失败的 acquire 同样缓存（{@code LIFECYCLE_REFUSAL} 多半是"稍后再来"，
+     * 轮中重试成功同样会重建 Pod），整轮复用同一条失败。
+     *
      * @return 沙盒行
+     * @throws SandboxUnavailableException 首次 acquire 失败的那一条，之后每次原样复用
      */
     private Sandbox sandbox() {
-        if (sandbox == null) {
-            sandbox = lifecycle.acquire(context.agentId(), context.userId(), context.taskId());
+        Sandbox cached = sandbox;
+        if (cached != null) {
+            return cached;
         }
-        return sandbox;
+        SandboxUnavailableException refused = acquireFailure;
+        if (refused != null) {
+            throw refused;
+        }
+        synchronized (this) {
+            if (sandbox != null) {
+                return sandbox;
+            }
+            if (acquireFailure != null) {
+                throw acquireFailure;
+            }
+            try {
+                sandbox = lifecycle.acquire(context.agentId(), context.userId(), context.taskId());
+            }
+            catch (SandboxUnavailableException ex) {
+                acquireFailure = ex;
+                throw ex;
+            }
+            return sandbox;
+        }
     }
 
     /**

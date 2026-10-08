@@ -330,6 +330,7 @@ class AgentReplyServiceTest {
      *
      * <p>这一条真跑满 120 秒：预算本身（要不要按 {@code MAX_TOOL_ITERS × exec 上限} 重算）
      * 是 Task 16 的裁定，这里只把"超时之后状态正确"从读码变成断言。
+     * （Task 16：把截止时间做成可注入后，这条同样的断言能在约 1 秒内跑完——Ruling 65。）
      */
     @Test
     void 整轮超时之后沙盒以空串停且任务落失败() {
