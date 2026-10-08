@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS `cue_sandbox` (
     `state`        VARCHAR(16)     NOT NULL DEFAULT 'RESERVED' COMMENT 'RESERVED 占位 STARTING 建Pod RUNNING 可用 RELEASING 停中 RELEASED 已停 FAILED 建失败 LOST 对账丢失',
     `active_flag`  TINYINT GENERATED ALWAYS AS (IF(`state` IN ('RESERVED','STARTING','RUNNING','RELEASING') AND `deleted` = 0, 1, NULL)) STORED COMMENT '非终态=1 终态=NULL；配 UNIQUE(agent_id, active_flag) 做 1:1',
     `expires_at`   DATETIME(3)     NOT NULL COMMENT '兜底回收时刻，建时=now+TTL，每次执行顺延',
-    `stop_reason`  VARCHAR(512)    NOT NULL DEFAULT '' COMMENT '停止/失败原因，空串=正常停止',
+    `stop_reason`  VARCHAR(512)    NOT NULL DEFAULT '' COMMENT '停止/失败原因；是否正常停止以终态 RELEASED（released_at 已落）为准，不看本列空否；回收器覆盖空串是刻意的（那是调用方 finally 没跑成的证据）',
     `released_at`  DATETIME(3)     DEFAULT NULL COMMENT '进入终态的时刻',
     `create_time`  DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
     `update_time`  DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '更新时间',

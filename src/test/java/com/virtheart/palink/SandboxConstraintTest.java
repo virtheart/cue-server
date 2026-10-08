@@ -1,6 +1,10 @@
 package com.virtheart.palink;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.virtheart.palink.core.k8s.K8sClusterReader;
+import com.virtheart.palink.core.sandbox.SandboxGateway;
+import com.virtheart.palink.core.sandbox.SandboxProperties;
+import com.virtheart.palink.core.sandbox.SandboxReaper;
 import com.virtheart.palink.core.sandbox.SandboxStates;
 import com.virtheart.palink.entity.AgentTask;
 import com.virtheart.palink.entity.Sandbox;
@@ -13,11 +17,18 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.DuplicateKeyException;
 
+import java.lang.reflect.Method;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * 1:1 配额与同 Agent 串行必须在真实 MySQL 上验：它们的落点是生成列上的唯一键，
@@ -45,6 +56,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * 把行改成 RUNNING 再因为"智能体不存在"落成 FAILED —— 断言会红，而 {@code @AfterEach} 撤不回这段状态改动。
  * 回收器那条同理，而且它读的是本类种的 {@code cue_sandbox} 非终态行：一轮 sweep 会在两条断言之间把它们
  * terminalize 掉，顺带去删 .env 那个集群里的 Pod。
+ *
+ * <p>Ruling 52 之后，<b>Reaper 的四条扫描 SQL</b>（含 {@code selectStuck(阈值)} 的
+ * {@code INTERVAL #{...} SECOND} 参数化、以及回收器"删前重读"那道守卫）也在这里对真库过一遍：
+ * 它们只有 mock 读过，而 mock 答不了"这段 SQL 在 MySQL 上到底选谁"。这些断言看的都是本类自己种的行。
  */
 @SpringBootTest(properties = {
     // 门控测试要的是"这一条 SQL/这一个类库的行为"，不是"整条链路跑起来"；
@@ -64,6 +79,9 @@ class SandboxConstraintTest {
     @Autowired
     private AgentTaskMapper taskMapper;
 
+    @Autowired
+    private SandboxProperties properties;
+
     private static long agentId() {
         return Long.parseLong(System.getProperty("palink.test.agent-id", "9001"));
     }
@@ -75,9 +93,9 @@ class SandboxConstraintTest {
 
     @AfterEach
     void cleanUp() {
-        // +1 是"集群求和"那条造的终态沙盒，+2 是"领取查询"那条造的别的 Agent 的两条任务；
-        // 沙盒与任务都按这三个 id 清，漏一个就会把下一轮跑的造数前提弄脏
-        List<Long> agents = List.of(agentId(), agentId() + 1, freeAgent());
+        // 沙盒行的 Agent 从 agentId() 一直占到 +7（四条扫描与逻辑删除那几条各用一个 Agent）。
+        // 任务还只按 +0/+1/+2 清：沙盒与任务都按这一整段清，漏一个就会把下一轮跑的造数前提弄脏
+        List<Long> agents = LongStream.rangeClosed(0, 7).map(offset -> agentId() + offset).boxed().toList();
         sandboxMapper.delete(Wrappers.<Sandbox>lambdaQuery().in(Sandbox::getAgentId, agents));
         taskMapper.delete(Wrappers.<AgentTask>lambdaQuery().in(AgentTask::getAgentId, agents));
     }
@@ -249,6 +267,209 @@ class SandboxConstraintTest {
             .as("正忙 Agent 的第二条（id=%s）不该被领走，别的 Agent 排队那条（id=%s）必须领得到，"
                 + "已收尾的那条更不许被重领", second.getId(), waiting.getId())
             .isEqualTo(waiting.getId());
+    }
+
+    /**
+     * 四条扫描各选到该选的行（Ruling 52）：过期、正在停、对账、卡住各一条，
+     * 逐条断言"选到且只选到该选的那行"。mock 版（SandboxReaperTest）给的是桩，这里给的是 SQL 本人的答案。
+     *
+     * <p>对账那一类故意是"两条都选"：{@code selectActiveRunning} 的谓词就是 {@code state='RUNNING'}，
+     * 而一条 RUNNING 行过期之后照样 RUNNING——两类天然重叠，回收器靠"对账排在过期前"与
+     * {@code markTerminal} 的 0 行 no-op（先收掉的那一方留住 stop_reason）解重叠，不靠扫描互斥。
+     */
+    @Test
+    void 四条扫描各选到该选的行() {
+        Sandbox expired = sandboxRow(SandboxStates.RUNNING);
+        expired.setExpiresAt(LocalDateTime.now().minusMinutes(10));
+        sandboxMapper.insert(expired);
+
+        Sandbox releasing = sandboxRow(SandboxStates.RELEASING);
+        releasing.setAgentId(agentId() + 1);
+        sandboxMapper.insert(releasing);
+
+        Sandbox running = sandboxRow(SandboxStates.RUNNING);
+        running.setAgentId(agentId() + 2);
+        sandboxMapper.insert(running);
+
+        Sandbox stuck = sandboxRow(SandboxStates.RESERVED);
+        stuck.setAgentId(agentId() + 3);
+        stuck.setCreateTime(LocalDateTime.now().minusMinutes(5));
+        sandboxMapper.insert(stuck);
+
+        assertThat(sandboxMapper.selectExpired()).extracting(Sandbox::getId)
+            .as("过期那一类：expires_at 已过的行").containsExactly(expired.getId());
+        assertThat(sandboxMapper.selectReleasing()).extracting(Sandbox::getId)
+            .as("正在停那一类：RELEASING 不看 expires_at").containsExactly(releasing.getId());
+        assertThat(sandboxMapper.selectActiveRunning()).extracting(Sandbox::getId)
+            .as("对账那一类把 RUNNING 都交出去（过期的那条也在，重叠由扫描顺序解）")
+            .containsExactlyInAnyOrder(expired.getId(), running.getId());
+        assertThat(sandboxMapper.selectStuck(280)).extracting(Sandbox::getId)
+            .as("卡住那一类：create_time 早于阈值的 RESERVED（280 是生产默认 2×(120+20)）")
+            .containsExactly(stuck.getId());
+    }
+
+    /**
+     * {@code selectStuck} 的 {@code INTERVAL #{stuckThresholdSeconds} SECOND} 必须真的从参数来（Ruling 52）：
+     * 同一行、两个阈值给出不同结果，写死成字面量就过不了这条。
+     * 参数名写错时这里也只会看到 {@code BindingException}——这条 SQL 到今天为止唯一的读者就是这里。
+     */
+    @Test
+    void 卡死阈值的参数真的生效() {
+        Sandbox stuck = sandboxRow(SandboxStates.RESERVED);
+        // 200 秒前占位：比 140 大、比 280 小，正好卡在两个阈值中间
+        stuck.setCreateTime(LocalDateTime.now().minusSeconds(200));
+        sandboxMapper.insert(stuck);
+
+        assertThat(sandboxMapper.selectStuck(140)).extracting(Sandbox::getId)
+            .as("140 秒阈值要选到它").containsExactly(stuck.getId());
+        assertThat(sandboxMapper.selectStuck(280)).extracting(Sandbox::getId)
+            .as("同一批行放到 280 秒阈值下就选不到——阈值必须真的进 SQL，不是字面量")
+            .isEmpty();
+
+        // 把 create_time 调早 5 分钟（生产默认阈值 2×(120+20)=280 下算卡死）
+        sandboxMapper.update(null, Wrappers.<Sandbox>lambdaUpdate()
+            .eq(Sandbox::getId, stuck.getId())
+            .set(Sandbox::getCreateTime, LocalDateTime.now().minusMinutes(5)));
+        assertThat(sandboxMapper.selectStuck(280)).extracting(Sandbox::getId)
+            .as("5 分钟前占位的行在默认阈值下必须被选到").containsExactly(stuck.getId());
+
+        // 刚占位的行在任何阈值下都不许算卡死（"140 秒选不到"的那一侧）
+        Sandbox fresh = sandboxRow(SandboxStates.RESERVED);
+        fresh.setAgentId(agentId() + 1);
+        fresh.setCreateTime(LocalDateTime.now());
+        sandboxMapper.insert(fresh);
+
+        assertThat(sandboxMapper.selectStuck(140)).extracting(Sandbox::getId)
+            .as("刚占位的行还在合法建立窗口里").containsExactly(stuck.getId());
+        assertThat(sandboxMapper.selectStuck(280)).extracting(Sandbox::getId)
+            .as("同上，默认阈值也不该碰它").containsExactly(stuck.getId());
+    }
+
+    /**
+     * 回收器的"删前重读"（Ruling 57）在真库上的那一角：扫描的旧快照与行"当下的样子"不一致时，
+     * 本轮既不删 Pod 也不写终态。
+     *
+     * <p>mock 版（SandboxReaperTest）已经钉过这个分支；这里要真库的是它给不了的两件：
+     * DATETIME(3) 回读之后 {@code Objects.equals} 的判据、以及 {@code renewExpiresAt} 真的把行改了之后
+     * 那次 {@code selectById} 读到新值。两侧都造——被顺延的行必须原封不动、没人动过的行必须照常收口：
+     * 少了后者，"整轮什么都不做"的实现也会让这条测试绿。
+     *
+     * <p>回收器用假网关/假集群读在本地拼：真 bean 会把整表四类全扫一遍、并按 .env 那个库里的集群行去删真实 Pod。
+     * {@code settle} 是私有方法，反射进去——扫描出的旧快照只有这么喂得进去
+     * （sweep 内部的扫描与收口之间没有缝，那份不一致只可能来自真并发）。
+     */
+    @Test
+    void 扫描后被顺延的行回收器不删也不写终态() {
+        Sandbox renewed = sandboxRow(SandboxStates.RUNNING);
+        renewed.setExpiresAt(LocalDateTime.now().minusMinutes(1));
+        sandboxMapper.insert(renewed);
+        // 扫描那一刻的快照：expires_at 已过
+        Sandbox staleSnapshot = sandboxMapper.selectById(renewed.getId());
+
+        // 快照与收口之间，另一条线程的 acquire 把它顺延到将来
+        assertThat(sandboxMapper.renewExpiresAt(renewed.getId(), LocalDateTime.now().plusMinutes(30))).isEqualTo(1);
+
+        SandboxGateway gateway = mock(SandboxGateway.class);
+        K8sClusterReader clusters = mock(K8sClusterReader.class);
+        when(clusters.require(any())).thenThrow(new IllegalStateException("临时库没有集群行"));
+        SandboxReaper reaper = new SandboxReaper(sandboxMapper, gateway, clusters, properties);
+
+        // 先跑一整轮扫描：顺延过的行连"过期"那一类都进不去
+        reaper.sweep();
+        assertThat(sandboxMapper.selectById(renewed.getId()).getState())
+            .as("顺延过的行不许被任何一类收走").isEqualTo(SandboxStates.RUNNING);
+
+        // 再把旧快照喂给收口：重读看见不一致，本轮整个不碰它（连删都不删）
+        settle(reaper, staleSnapshot, SandboxStates.LOST, "超时未回收（expires_at 已过）");
+
+        Sandbox after = sandboxMapper.selectById(renewed.getId());
+        assertThat(after.getState()).isEqualTo(SandboxStates.RUNNING);
+        assertThat(after.getReleasedAt()).as("没被写终态就不该有 released_at").isNull();
+        assertThat(after.getStopReason()).as("stop_reason 一个字都不许动").isEmpty();
+        assertThat(sandboxMapper.selectActiveByAgent(renewed.getAgentId())).as("额度还在它手里").isNotNull();
+
+        // 对照组：没人动过的同款行，同一个 settle 必须把它收成 LOST——否则"跳过"可能是"整条路没跑"
+        Sandbox doomed = sandboxRow(SandboxStates.RUNNING);
+        doomed.setAgentId(agentId() + 1);
+        doomed.setExpiresAt(LocalDateTime.now().minusMinutes(1));
+        sandboxMapper.insert(doomed);
+        settle(reaper, sandboxMapper.selectById(doomed.getId()), SandboxStates.LOST, "超时未回收（expires_at 已过）");
+
+        Sandbox collected = sandboxMapper.selectById(doomed.getId());
+        assertThat(collected.getState()).isEqualTo(SandboxStates.LOST);
+        assertThat(collected.getReleasedAt()).isNotNull();
+        assertThat(collected.getStopReason()).contains("超时未回收");
+
+        // 临时库里没有集群行：整条路一次删除都不该发生（对照组的收口走的是"读不到集群"那一支）
+        verify(gateway, never()).deletePod(any(), any());
+    }
+
+    /**
+     * 逻辑删除的行哪一类扫描都看不见（Ruling 52 的尾巴）：四条扫描走的都是生成列
+     * {@code active_flag = 1}，而删除会让它归 NULL。
+     *
+     * <p>先证明"这些行真的在表里、扫描看得见"（删除前各选到一次），再删，再插四条同形状的活行：
+     * 删除侧必须一条都不剩，活行侧必须每条都在——两边合起来，"看不见"才不是"查询坏了"的另一种说法。
+     */
+    @Test
+    void 逻辑删除的行哪一类扫描都看不见() {
+        Sandbox deletedExpired = sandboxRow(SandboxStates.RUNNING);
+        deletedExpired.setExpiresAt(LocalDateTime.now().minusMinutes(10));
+        Sandbox deletedReleasing = sandboxRow(SandboxStates.RELEASING);
+        deletedReleasing.setAgentId(agentId() + 1);
+        Sandbox deletedRunning = sandboxRow(SandboxStates.RUNNING);
+        deletedRunning.setAgentId(agentId() + 2);
+        Sandbox deletedStuck = sandboxRow(SandboxStates.RESERVED);
+        deletedStuck.setAgentId(agentId() + 3);
+        deletedStuck.setCreateTime(LocalDateTime.now().minusMinutes(5));
+        List<Sandbox> deleted = List.of(deletedExpired, deletedReleasing, deletedRunning, deletedStuck);
+        deleted.forEach(sandboxMapper::insert);
+
+        // 删除前：四类各自看得见它们（表里有行、谓词匹配）
+        assertThat(sandboxMapper.selectExpired()).extracting(Sandbox::getId).contains(deletedExpired.getId());
+        assertThat(sandboxMapper.selectReleasing()).extracting(Sandbox::getId).contains(deletedReleasing.getId());
+        assertThat(sandboxMapper.selectActiveRunning()).extracting(Sandbox::getId)
+            .contains(deletedExpired.getId(), deletedRunning.getId());
+        assertThat(sandboxMapper.selectStuck(280)).extracting(Sandbox::getId).contains(deletedStuck.getId());
+
+        deleted.forEach(row -> sandboxMapper.deleteById(row.getId()));
+
+        // 删除后：换成四条同形状的活行，四类必须"只选到活的那条"
+        Sandbox liveExpired = sandboxRow(SandboxStates.RUNNING);
+        liveExpired.setAgentId(agentId() + 4);
+        liveExpired.setExpiresAt(LocalDateTime.now().minusMinutes(10));
+        Sandbox liveReleasing = sandboxRow(SandboxStates.RELEASING);
+        liveReleasing.setAgentId(agentId() + 5);
+        Sandbox liveRunning = sandboxRow(SandboxStates.RUNNING);
+        liveRunning.setAgentId(agentId() + 6);
+        Sandbox liveStuck = sandboxRow(SandboxStates.RESERVED);
+        liveStuck.setAgentId(agentId() + 7);
+        liveStuck.setCreateTime(LocalDateTime.now().minusMinutes(5));
+        List.of(liveExpired, liveReleasing, liveRunning, liveStuck).forEach(sandboxMapper::insert);
+
+        assertThat(sandboxMapper.selectExpired()).extracting(Sandbox::getId)
+            .as("过期扫描：活行在、已删的四条一条都不在").containsExactly(liveExpired.getId());
+        assertThat(sandboxMapper.selectReleasing()).extracting(Sandbox::getId)
+            .as("正在停扫描：同上").containsExactly(liveReleasing.getId());
+        assertThat(sandboxMapper.selectActiveRunning()).extracting(Sandbox::getId)
+            .as("对账扫描：同上（两条 RUNNING 的活行都在）")
+            .containsExactlyInAnyOrder(liveExpired.getId(), liveRunning.getId());
+        assertThat(sandboxMapper.selectStuck(280)).extracting(Sandbox::getId)
+            .as("卡死扫描：同上").containsExactly(liveStuck.getId());
+    }
+
+    /**
+     * 走一遍回收器的私有 {@code settle}：扫描快照只有这个口子喂得进去（见上一条测试的说明）。
+     */
+    private static void settle(SandboxReaper reaper, Sandbox snapshot, String to, String reason) {
+        try {
+            Method method = SandboxReaper.class.getDeclaredMethod("settle", Sandbox.class, String.class, String.class);
+            method.setAccessible(true);
+            method.invoke(reaper, snapshot, to, reason);
+        }
+        catch (ReflectiveOperationException ex) {
+            throw new IllegalStateException("SandboxReaper.settle 的签名变了，这条在库断言要跟着改", ex);
+        }
     }
 
     private AgentTask queuedTask(long seq) {

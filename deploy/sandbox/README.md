@@ -126,12 +126,56 @@ Task 12 落地后确实是两档：4xx 且响应体是这里的形状 → `Sandb
   本侧等待还会跟着溢出。夹完的两个数字都由同一个值推出来。
 - **就绪判据**：Pod ready **且** `/healthz` 的 `python` 与 `node` 两个字段都非空。
   `ok` 只代表进程能答话，不代表档位承诺的运行时看得见。ready 之后那段窗口按**墙上时间**轮询
-  （截止时刻），不再按轮数乘上每轮自己的 HTTP 等待——`SandboxGateway.waitReady(timeoutSeconds)`
-  承诺的就是"最长等这么多秒"，Task 13 的 STARTING 预算可以直接照它算。
+  （截止时刻），不再按轮数乘上每轮自己的 HTTP 等待。`SandboxGateway.waitReady(timeoutSeconds)`
+  承诺的只是"等 Pod **ready** 不超过这么多秒"，**不是**一次 STARTING 的最坏墙上时间：
+  ready 之后还有收敛窗口（`HEALTHZ_WINDOW_SECONDS` 默认 15 秒）与窗口里最后一轮在途请求
+  （`HEALTHZ_WAIT_SECONDS` 默认 5 秒）。所以 Task 13 的 STARTING 预算按
+  `timeoutSeconds + 那两段之和`（默认 ≈ +20 秒）算，不按配置值本身算——`startingBudgetSeconds()`
+  与回收器的"卡死阈值"都由这个数派生，网关调窗口时它们跟着动。
 - **失败两档有共同父类** `SandboxFailureException`：只想知道"沙箱出事了"时 catch 那一个类型就够。
   两档都带结构化的 `reason()` 与 `httpStatus()`，所以"RBAC 没配（`API_SERVER_STATUS`+403）"、
   "Pod 被驱逐（`API_SERVER_STATUS`+404）"、"连不上（`TRANSPORT_FAILURE`，无状态码）"三种处置方式
   不同的情况在调用方是判断字段，不用匹配消息字串。沙箱级的消息一律带集群与 Pod 的身份并记一次日志。
+
+## 兜底回收器（Task 14，运维面）
+
+Agent 的轮询线程崩了不会走 `finally`，`SandboxReaper.sweep()` 是唯一防线：四类目标，各自的判据与终态：
+
+| 目标 | 判据 | 收成 | 备注 |
+| --- | --- | --- | --- |
+| 正在停 | `state = RELEASING` | `RELEASED` | **每一轮即收**，不看 `expires_at`（`release()` 半途崩掉、或建 Pod 结果未知那一档留下的行，TTL 是 1800 秒，按 TTL 等等于白卡半小时）。行里原有的 `stop_reason` 留住，只追加"兜底回收：…" |
+| 对账（丢失） | 账上 `RUNNING`，集群里我们的 Pod 没了 | `LOST` | "没了"的三条判据：查不到同名 Pod / `pod_uid` 不同（同名重建）/ phase 是 `Failed` 或 `Succeeded`——被驱逐与 OOMKilled 的 Pod 对象**仍然存在**，只看"在不在"永远收不掉 |
+| 过期 | `expires_at` 已过 | `LOST` | 每次工具调用都会顺延 `expires_at`，"没被续期"就是"没人再用了"的唯一可见证据 |
+| 卡住 | `RESERVED/STARTING` 且 `create_time` 早于阈值 | `FAILED` | 阈值 = **2 ×** 一次建立的最坏墙上时间（默认 ≈ 2×140=280 秒）；第二份盖的是 `createPod` 自己的墙上时间（镜像排队、API 往返），它不在 `waitReady` 预算里 |
+
+- **间隔**：`palink.sandbox.reaper-interval-ms`（`application.yaml`），环境变量
+  **`SANDBOX_REAPER_INTERVAL_MS`**，默认 **60000**（毫秒）。首轮与两轮之间共用这一个旋钮
+  （与领取轮询是两个独立的键）；门控测试把首轮推到一小时，让上下文测试里的调度器停摆。
+- **`LOST` 到底说明什么**：账上活着、而集群里查无此 Pod（或 phase 已是 `Failed`/`Succeeded`）——
+  节点驱逐、OOMKilled、Pod 被人手删都走这一类；它不是"超时"，超时会有 `stop_reason` 写着"超时未回收"。
+  进 `LOST` 之后没有任何东西能再把那个容器对上号，所以例外路径宁可多等一轮也不误判（见下）。
+- **删前重读**：扫描交出的是一份旧快照；删 Pod 之前按 id 重读那一行，`state` 或 `expires_at`
+  与快照不一致（扫描之后被顺延/救活/改走）就本轮整个不碰它——宁可多等一轮，也不删一条还活着、
+  正在被人用的沙盒（Ruling 57；残余的 TOCTOU 窗口只在类注释里说清）。
+- **删不掉也收口**：账本才是分配器——留一条非终态行会把这个 Agent 的 1:1 额度永久卡住，
+  比留一个孤儿容器严重；漏掉的容器由 Pod 自己的 `activeDeadlineSeconds`（档位的 1800 秒）收。
+  集群行整个读不到时这一行只记账本不碰集群（对账不判丢失、RELEASING 本轮不收）。
+- **RBAC**：这一面用的集群凭据（kubeconfig）至少要有 `pods` 的 **create/get/watch/delete**
+  （建、等就绪、对账、删；回收器只用得到其中 get/delete 那一半）、**`pods/proxy`**
+  （`/exec`、文件、`/healthz` 全从 pod-proxy 走）与 **`pods/log`**（建失败原因里那段日志尾部）。
+  缺 `pods/proxy` 的表现是"所有沙箱都死了"，唯一线索是网关日志里点名的那个集群。
+
+## 工具白名单：`cue_agent.tools_allow` / `tools_deny`（Task 15，运维面）
+
+这两列是沙盒工具可见性的唯一开关（四个工具名：`sandbox_exec`、`sandbox_read_file`、
+`sandbox_write_file`、`sandbox_list_files`，逗号分隔），口径三条：
+
+- **空 / NULL = 不限制**（不是"一个都不许"）：今天所有已建 Agent 的两列都空着，口径一反就当场失去沙盒。
+- **`tools_deny` 压过 `tools_allow`**：进了黑名单的名字，白名单里再写也不放行。
+- **比对忽略大小写与前后空格**（这两列是人手写进库的），`SANDBOX_EXEC` 与 ` sandbox_exec ` 都算数。
+
+判定在 `AgentToolPolicy`（纯函数）；白名单外的工具在装配 Toolkit 时就被摘掉，模型根本看不见。
+改这两列不用重启：下一个任务取 Agent 行时生效。
 
 ## 镜像构建的校验（不是运行时校验）
 

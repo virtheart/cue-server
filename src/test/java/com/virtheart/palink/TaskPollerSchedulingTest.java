@@ -67,6 +67,7 @@ class TaskPollerSchedulingTest {
     private static final List<Class<?>> CONTEXT_TESTS = List.of(
         PalinkApplicationTests.class,
         SandboxConstraintTest.class,
+        SandboxLiveTest.class,
         K8sClusterRegisterTest.class,
         AvatarBackfillTest.class);
 
