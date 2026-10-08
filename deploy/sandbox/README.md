@@ -43,10 +43,12 @@ Kubernetes API server 的 pod-proxy 打这四个 POST 与一个 `/healthz`。
   环境。极端情况（漏网进程自己 `setsid` 过又攥着管道）会给收尾 5 秒（`KILL_GRACE_SECONDS`），
   拿不到就用第一次超时异常里已攒到的部分输出，响应不会跟着卡死。
 - `/exec` 内部串行（一把 `threading.Lock`）：并行跑会让 pip 与 npm 抢同一个环境。
-  **排队有上限**：最多等 5 秒（`BUSY_WAIT_SECONDS`），等不到就 **400 + `detail:"sandbox busy"`**。
+  **排队有上限**：最多等 5 秒（`BUSY_WAIT_SECONDS`），等不到就 **400 + `{"ok":false,"detail":"sandbox busy","code":"busy"}`**。
   上一版无上限排队：两个 60 s 的 exec 会让网关在自己的 `execTimeout + 10 s` 上先超时，
   而 agent 之后照样回 200——wedged 队列必须当场可见，不能转成客户端超时。Task 12 收到
   `sandbox busy` 应当退避重试（或排队），不是判定沙箱不可用。
+  `code` 是 Task 11 复核之后**追加**的机器可读位（`detail` 照旧留着）：网关先认 `code:"busy"`，
+  没有这一位的老镜像退回字串匹配，所以两边不必同版本发布。
 - `/files/list` 超过 2000 条（`ENTRY_LIMIT`）时 `truncated:true`（上一版静默截断、不吭声）；
   列表里某个名字被并发的 `/exec` 刚好删掉时，那一条跳过、其余照常返回——一个竞态不许把整份列表变成 500。
 - `/healthz`：`python` 取解释器自己（`platform.python_version()`，不是 ENV 声明值——上一版 echo 的
@@ -64,15 +66,44 @@ Kubernetes API server 的 pod-proxy 打这四个 POST 与一个 `/healthz`。
 | `command`/`content`/`timeout_seconds` 不合法、入参不是 JSON 对象、路径越界 | **400** `{"ok":false,"detail":"…"}` | 工具级：`detail` 当消息喂回模型；别重建 Pod |
 | 文件不存在 / 目标是个目录 / 权限不够（`FileNotFoundError`、`IsADirectoryError`、`NotADirectoryError`、`PermissionError`） | **400** | 同上：一次普通的 `cat` 未命中**不是**"沙箱死了" |
 | 命令太长装不进 `execve`（`E2BIG`，Linux 单个参数 ~128 KiB）、路径太长（`ENAMETOOLONG`）、符号链接成环（`ELOOP`） | **400** | 同上：换一条短点的命令是模型的事 |
-| 串行锁 5 秒内排不到 | **400** `detail:"sandbox busy"` | 退避重试；同一个沙箱一次只跑一件事 |
+| 串行锁 5 秒内排不到 | **400** `{"ok":false,"detail":"sandbox busy","code":"busy"}` | 工具级且**可重试**：`SandboxInstructionException(retryable=true)`，退避再发一次；同一个沙箱一次只跑一件事 |
 | 请求体长度不对（坏 `Content-Length` / 负数）/ 用了 `Transfer-Encoding: chunked` | **400** / **411**，并关连接 | 调用姿势错了；不是沙箱故障 |
 | 命令本身跑失败（`exit_code != 0`） | **200** + `exit_code` | 正常结果，不是 HTTP 错误 |
 | 其它异常（镜像里缺二进制、磁盘/内核层面的故障） | **500** `{"ok":false,"detail":"类型: 原因"}` | 沙箱级：`SandboxUnavailableException`，交 Task 13 的生命周期处理 |
+| `Popen` 起不来：`/bin/bash`（或 `/workspace`）不在镜像里 | **500**（同上） | 沙箱级。文件路由上的 `FileNotFoundError` 是 400（"那个文件不存在"），`/exec` 里的是 500（"这个容器缺二进制"）——同一个 errno，两个档，别并到 4xx 那一堆里去 |
 | 连不上 / 读超时 / 响应不是 JSON | —（没有 HTTP 语义） | 沙箱级，同上 |
 
 一句话：**4xx = 这条指令的问题（tool-level message），5xx 与 I/O 失败 = 这个沙箱的问题**。
 上一版把"读一个不存在的文件""一条 200 KiB 的命令"都放在 500 上，而网关把任何非 2xx 一律读成
 `SandboxUnavailableException`——于是模型少打一个字符就变成"重建 Pod"。
+Task 12 落地后确实是两档：4xx 且响应体是这里的形状 → `SandboxInstructionException`（带 `status`/`detail`/
+`retryable`），其余（5xx、连不上、响应不是 JSON、**API Server 自己回的 4xx**——`{"kind":"Status",…}`，
+比如 Pod 已被驱逐）→ `SandboxUnavailableException`。
+
+## Task 12 已经定下来的传输面事实（改接口前先看这段）
+
+- **路径形状**：`/api/v1/namespaces/{ns}/pods/{pod}:{port}/proxy{agentPath}`，由
+  `Fabric8SandboxGateway.proxyPath` 单独成函数并对着字面断言。
+- **必须拼成绝对地址**：`client.getHttpClient().newHttpRequestBuilder().uri(String)` 在 fabric8 7.8.0
+  的 Vert.x 后端**不认相对路径**，`/api/v1/...` 会在 `sendAsync` 里抛
+  `java.net.MalformedURLException: no protocol`。所以发出去的是 `getMasterUrl() + 上面那条路径`。
+- **凭据不用手工加**：同一条 proxy 路径的四条实测（2026-10-08，orbstack 单节点，
+  `kubectl get --raw` 与 Java 各自跑过）：无凭据 → 401；kubeconfig 的客户端证书 → 200；
+  仅 bearer token（一个没有 `pods/proxy` 权限的 ServiceAccount）→ 403 且消息里点名那个 SA；
+  无凭据 + 手工 `Authorization` 头 → 403（同上）。第三条是判决性的：请求里一个头都没加，
+  API Server 仍把调用者认成了那个 SA —— token 是 fabric8 在客户端层加的，证书在 TLS 层，
+  两者都与路径无关。**因此网关不显式加 `Authorization`，也不退回 `exec()`/port-forward。**
+  （做负对照时要关掉 fabric8 的 autoConfigure：`-Dkubernetes.disable.autoConfig=true`，
+  否则它会自己去读 `~/.kube/config` 把凭据补齐，"匿名客户端"就不匿名了。）
+- **宿主直连 Pod IP 在这台机器上其实是通的**（`curl http://192.168.194.10:8000/healthz` → 200），
+  计划里"Pod 网段不可路由"那句在 OrbStack 上不成立；仍走 proxy 的真实理由是
+  ①不假设集群拓扑、②凭据只有一份、③`/exec` 本身没有鉴权，把它收在 API Server 一侧才是边界。
+- **线路体积由网关再限一层**（本镜像只保证**字段值** ≤ 64 KiB）：请求体 > 4 MiB 就地按工具级拒绝
+  （`/files/write` 容器侧本来没有入参上限），响应体 > 8 MiB 按沙箱级拒绝（说明镜像里的截断口径
+  与这份代码不是同一版本），`stdout`/`stderr` 进 `ExecResult` 前再按 `stdout-limit-bytes` 按字节切一次
+  并把 `truncated` 置上。
+- **就绪判据**：Pod ready **且** `/healthz` 的 `python` 与 `node` 两个字段都非空。
+  `ok` 只代表进程能答话，不代表档位承诺的运行时看得见。
 
 ## 镜像构建的校验（不是运行时校验）
 

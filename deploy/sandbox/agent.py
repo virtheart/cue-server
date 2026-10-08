@@ -12,8 +12,10 @@ Java 侧不再重复实现一遍。
 1. 文件 API 不许改字节：读写都要 newline=""，size 报的是"实际产出的字节数"。
 2. 限流单位是字节：STDOUT_LIMIT 与 Java 侧 stdoutLimitBytes 说的必须是同一件事。
 3. 状态码分档：调用方自己能修的一律 400 + 带内 detail，真服务端故障才 500——
-   Task 12 的网关把任何非 2xx 都读成"沙箱没了"，一条普通的 cat 未命中不能占这个档。
-4. 不许把客户端拖成超时：锁拿不到就 400 sandbox busy；超时要杀干净整个进程组。
+   Task 12 的网关照这两档分开抛（400 → 这条指令的问题，喂回模型；500/连不上 → 沙箱的问题，
+   交生命周期），所以一个普通的 cat 未命中不许占 500，而"镜像里没有 /bin/bash"这种
+   Popen 级 ENOENT 也不许占 400。
+4. 不许把客户端拖成超时：锁拿不到就 400 + code:"busy"（可重试的机器可读位），超时要杀干净整个进程组。
 """
 import errno
 import json
@@ -39,6 +41,18 @@ CLIENT_OS_ERRORS = (FileNotFoundError, NotADirectoryError, IsADirectoryError, Pe
 # 其他要归 400 的 errno：命令太长装不进 execve（Linux 单个参数 128 KiB 上限）、
 # 路径过长、符号链接绕圈——都是"这条指令本身不行"，不是 agent 坏了。
 CLIENT_ERRNOS = frozenset({errno.E2BIG, errno.ENAMETOOLONG, errno.ELOOP})
+
+
+class SandboxBusy(ValueError):
+    """串行锁排不到：换一个时刻再发一次就有可能成。
+
+    带一个机器可读的 ``code``，网关（Task 12）据此把"正忙"和"你这条指令写错了"分开——
+    上一版只有 ``detail`` 字串可认，改一句措辞就把调用方瞎了。响应形状是** additive** 的：
+    ``detail`` 照旧留着，老网关不受影响。
+    """
+
+    code = "busy"
+
 
 _lock = threading.Lock()
 
@@ -270,7 +284,11 @@ class Handler(BaseHTTPRequestHandler):
     def _client_error(self, ex):
         """4xx：这条指令本身不行（路径越界、文件不存在、命令太长、沙箱正忙）。"""
         detail = str(ex) if isinstance(ex, ValueError) else type(ex).__name__ + ": " + str(ex)
-        self._safe_json(400, {"ok": False, "detail": detail})
+        payload = {"ok": False, "detail": detail}
+        code = getattr(ex, "code", None)
+        if code:
+            payload["code"] = code          # 追加一位，老调用方按 detail 读仍然成立
+        self._safe_json(400, payload)
 
     def _server_error(self, ex):
         """5xx：真服务端故障。Task 12 只该在这一档上认定"沙箱不可用"。"""
@@ -285,9 +303,16 @@ class Handler(BaseHTTPRequestHandler):
         # 排队必须有上限（实测无上限时：两个 60s 的 exec 排队，网关在 execTimeout+10s
         # 就超时了，agent 还在慢慢跑、事后回 200——客户端看到的是"沙箱死了"）。
         if not _lock.acquire(True, BUSY_WAIT_SECONDS):
-            raise ValueError("sandbox busy")
+            raise SandboxBusy("sandbox busy")
         try:
             code, out, err, timed_out = run_command(command, timeout)
+        except FileNotFoundError as ex:
+            # Popen 起不来 = /bin/bash（或 /workspace 这个 cwd）不在镜像里。文件路由上的
+            # FileNotFoundError 是"文件不存在"、归 400，而这里是"这个沙箱缺二进制"，
+            # README 承诺的"缺二进制 → 500"说的就是这一条——上一版 CLIENT_OS_ERRORS 一刀切，
+            # 服务端故障从 400 冒出来，网关按分档规则会把它当"这条指令写错了"，Pod 就再也不重建了。
+            self._server_error(ex)
+            return
         finally:
             _lock.release()
         out_text, out_trunc = clip(out)
