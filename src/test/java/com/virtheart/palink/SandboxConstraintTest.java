@@ -39,14 +39,21 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * <p>每条测试自己清自己的行（agent_id 用 -D 传进来的专用值），并且<b>不靠事务回滚</b>——
  * 唯一键的行为要看真实数据，回滚会让第二次插入根本看不见第一次。
  *
- * <p>这里的领取轮询是刻意停掉的（见类上那条 {@code poll-initial-delay-ms=86400000}）：
+ * <p>这里的领取轮询与兜底回收器都是刻意停掉的（见类上那两条 {@code poll-initial-delay-ms=86400000} 与
+ * {@code reaper-interval-ms=3600000}）：
  * 本类种的 QUEUED 行与真轮询器读的是<b>同一条</b>领取查询，不停掉就是它先抢走、
  * 把行改成 RUNNING 再因为"智能体不存在"落成 FAILED —— 断言会红，而 {@code @AfterEach} 撤不回这段状态改动。
+ * 回收器那条同理，而且它读的是本类种的 {@code cue_sandbox} 非终态行：一轮 sweep 会在两条断言之间把它们
+ * terminalize 掉，顺带去删 .env 那个集群里的 Pod。
  */
 @SpringBootTest(properties = {
     // 门控测试要的是"这一条 SQL/这一个类库的行为"，不是"整条链路跑起来"；
     // 轮询器留在这里只会抢走自己种的行，所以把首轮推迟到测试早就跑完之后
-    "palink.sandbox.poll-initial-delay-ms=86400000"
+    "palink.sandbox.poll-initial-delay-ms=86400000",
+    // 回收器（Task 14）同理，而且这里更直接：本种的行就是 cue_sandbox 里非终态的那几条，
+    // 一轮 sweep 会在断言之间把它们 terminalize 掉（并去删 .env 那个集群里的 Pod）
+    "palink.sandbox.poll-interval-ms=3600000",
+    "palink.sandbox.reaper-interval-ms=3600000"
 })
 @EnabledIfSystemProperty(named = "palink.sandbox.live", matches = "true")
 class SandboxConstraintTest {

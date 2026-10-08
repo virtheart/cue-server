@@ -7,9 +7,13 @@ import org.springframework.boot.test.context.SpringBootTest;
 // 顺带把领取轮询的首轮推到一天：@SpringBootTest 的上下文里调度线程是真的在跑的（实测 scheduling-1 会去起连接池），
 // 不管住它，每次跑测试都会对开发库的 cue_task 做锁定读与 UPDATE —— 这条测试的职责是"接得上"，不是"真领一条任务"。
 // 领取行为由 TaskPollerTest 验（同步分支，不碰库）。
+// 回收器（Task 14）是这一支计划里第二条 @Scheduled，同一个口径一起管住：那条扫描会读 cue_sandbox 并删 Pod，
+// 而它连的集群就是 .env 里那个，一轮就能把真实用户的沙盒删掉。键名与值由 TaskPollerSchedulingTest 对账。
 @SpringBootTest(properties = {
     "palink.sandbox.master-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-    "palink.sandbox.poll-initial-delay-ms=86400000"
+    "palink.sandbox.poll-initial-delay-ms=86400000",
+    "palink.sandbox.poll-interval-ms=3600000",
+    "palink.sandbox.reaper-interval-ms=3600000"
 })
 class PalinkApplicationTests {
 

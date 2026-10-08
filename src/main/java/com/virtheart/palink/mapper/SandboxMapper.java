@@ -17,10 +17,14 @@ import java.util.List;
  * 生成列是唯一键的一部分，用它查就等价于查唯一键管着的那批行，不会出现两边判据不同步。
  *
  * <p>手写 SQL 的逻辑删除条件：{@code @TableLogic} 只改写 MP 自己生成的语句与 Wrapper 查询，这里得自己带。
- * 五条按 {@code active_flag = 1} 收的语句不必再写 {@code deleted = 0}——生成列的表达式就是
+ * 九条按 {@code active_flag = 1} 收的语句（含回收器那四条扫描）不必再写 {@code deleted = 0}——生成列的表达式就是
  * {@code state IN (非终态) AND deleted = 0}，被逻辑删除的行 active_flag 已是 NULL、根本进不来；
  * {@link #transition} 不同：它收的是调用方给的那个前置状态，不预设起点一定在非终态里，
  * 也就不能靠生成列替它挡掉已删除的行——{@code deleted = 0} 得明写在 WHERE 里。
+ *
+ * <p>四条扫描的口径与 {@code uk_agent_active} 是同一句话（都走生成列），所以"回收器看不看得见这一行"
+ * 与"这一行还占不占着这个 Agent 的额度"永远一致；扫描<b>不带 LIMIT</b>是刻意的：
+ * 少收一行就等于那个 Agent 永久拿不到沙盒，一轮扫完再由 {@code SandboxReaper} 逐条隔离失败。
  */
 @Mapper
 public interface SandboxMapper extends MPJBaseMapper<Sandbox> {
@@ -86,6 +90,53 @@ public interface SandboxMapper extends MPJBaseMapper<Sandbox> {
     @Update("UPDATE cue_sandbox SET state = #{to}, stop_reason = #{stopReason}, released_at = NOW(3) "
         + "WHERE id = #{id} AND active_flag = 1")
     int markTerminal(@Param("id") Long id, @Param("to") String to, @Param("stopReason") String stopReason);
+
+    /**
+     * 已过期但仍非终态的行：兜底回收的第一类。
+     *
+     * <p>读的是 {@code expires_at} 这一列而不是"行存在多久"——{@code renewExpiresAt} 每次工具调用都
+     * 顺延它，所以"没被续期"就是"没人再用了"的唯一可见证据。
+     *
+     * @return 行列表
+     */
+    @Select("SELECT * FROM cue_sandbox WHERE active_flag = 1 AND expires_at < NOW(3)")
+    java.util.List<Sandbox> selectExpired();
+
+    /**
+     * 占位/建 Pod 卡住超过耐心的行：真相是"起了个 RESERVED 而 Pod 永远没成功"。
+     *
+     * <p>耐心（{@code budgetSeconds}）由调用方（{@code SandboxReaper}）从
+     * {@code SandboxLifecycle.startingBudgetSeconds(properties)} 取——那是"一次建立在最坏情况下的
+     * 墙上时间"（就绪超时 + ready 之后的收敛窗口与一次在途请求），<b>不是</b>随手写的分钟数：
+     * 抄一个常量，网关调大收敛窗口而这里没跟着动时，回收器会在还在等 /healthz 的那一轮把行收掉，
+     * 而 TTL 那类断言对两种数值都绿（同复核 M5 的口径）。间隔本身不加配置项。
+     *
+     * @param budgetSeconds 一次建立允许的最坏墙上秒数
+     * @return 行列表
+     */
+    @Select("SELECT * FROM cue_sandbox WHERE active_flag = 1 AND state IN ('RESERVED','STARTING') "
+        + "AND create_time < NOW(3) - INTERVAL #{budgetSeconds} SECOND")
+    java.util.List<Sandbox> selectStuck(@Param("budgetSeconds") long budgetSeconds);
+
+    /**
+     * 状态 RUNNING 的行，供对账（集群里还在不在）。
+     *
+     * @return 行列表
+     */
+    @Select("SELECT * FROM cue_sandbox WHERE active_flag = 1 AND state = 'RUNNING'")
+    java.util.List<Sandbox> selectActiveRunning();
+
+    /**
+     * 正在停的行（RELEASING）：每一轮都收，不看 {@code expires_at}。
+     *
+     * <p>为什么单列一类：{@code release()} 与建 Pod 结果未知那一档（Ruling 41）都会留下 RELEASING，
+     * 前者的进程可能在两条写之间崩掉，后者干脆把行交给了回收器。它们的 TTL 是 1800 秒，
+     * 只靠 {@link #selectExpired()} 就等于让那个 Agent 半小时拿不到沙盒。
+     *
+     * @return 行列表
+     */
+    @Select("SELECT * FROM cue_sandbox WHERE active_flag = 1 AND state = 'RELEASING'")
+    java.util.List<Sandbox> selectReleasing();
 
     /**
      * 非终态沙盒按状态分组计数（回收器与观测用）。

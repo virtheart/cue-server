@@ -43,7 +43,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest(properties = {
     // 门控测试要的是"补头像"这件事，不是"整条链路跑起来"；
     // 轮询器留在这里会领走真实用户的任务，所以把首轮推迟到测试早就跑完之后
-    "palink.sandbox.poll-initial-delay-ms=86400000"
+    "palink.sandbox.poll-initial-delay-ms=86400000",
+    // 回收器（Task 14）是同一个口径的第二条 @Scheduled：它连的就是 .env 那个库，
+    // 一轮扫描会去删真实用户正在跑的 Pod，所以同样推迟
+    "palink.sandbox.poll-interval-ms=3600000",
+    "palink.sandbox.reaper-interval-ms=3600000"
 })
 @EnabledIfSystemProperty(named = "palink.backfill.avatar", matches = "true")
 class AvatarBackfillTest {
