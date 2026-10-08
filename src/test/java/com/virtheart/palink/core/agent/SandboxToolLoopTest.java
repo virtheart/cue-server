@@ -1,0 +1,196 @@
+package com.virtheart.palink.core.agent;
+
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import cn.hutool.json.JSONUtil;
+import com.virtheart.palink.core.sandbox.ExecResult;
+import com.virtheart.palink.core.sandbox.SandboxLifecycle;
+import com.virtheart.palink.core.sandbox.SandboxStates;
+import com.virtheart.palink.entity.Agent;
+import com.virtheart.palink.entity.Sandbox;
+import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.state.InMemoryAgentStateStore;
+import io.agentscope.core.tool.Toolkit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
+import reactor.core.publisher.Flux;
+
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * 模型发起 tool_use 时，工具必须真的被执行，且第二轮正文要交回调用方。
+ *
+ * <p>这是整条链路的收口断言：前面十几个 Task 建的是"能不能执行"，这一条验的是"模型有没有机会用它"。
+ * 少了这一条，Agent 会表现为"会聊天但从不跑代码"，而且看不出任何报错。
+ *
+ * <p>假 Model 按调用次数发脚本：第一次发 tool_use（带 sandbox_exec 与入参），第二次发正文。
+ * 第二轮收到的消息列表里必须已经有工具结果——那是 ReAct 循环真的在转的证据，
+ * 所以这里把每轮的消息数记下来断言"变多了"，而不是只看最终文本。
+ *
+ * <p><b>实跑定下的三条（brief Step 5 末尾注记的对账，探针实测）</b>：
+ * <ol>
+ *   <li>假 Model 的 tool_use 必须带 {@code content}（入参 JSON 文本，真实 provider 的解析器
+ *       也总是填它）。{@code ToolUseBlock} 只有 input 时，执行前的 schema 校验会拿
+ *       {@code getContent()==null} 去校验并直接拒掉——工具方法一次都不会被调到，
+ *       而模型照样收到"参数校验失败"的结果往下走，表现为"工具静默不执行"。</li>
+ *   <li>{@code finishReason} 的取值对循环没有影响：2.0.3 的 ReAct 循环判"要不要继续"看的是
+ *       上下文里有没有待执行的 {@code ToolUseBlock}（{@code ToolProvider} 那条 pending 链表），
+ *       不是 finishReason 字串。这里仍照真实 provider 的风格填 {@code "tool_calls"}，
+ *       但断言不依赖它。</li>
+ *   <li>reassemble 出的 builder 必需项就是下面这一串：{@code name/model/toolkit}，
+ *       会话落点靠 {@code defaultSessionId + stateStore} 显式给出（不显式给也能建，
+ *       但会话键会退化成 agent name）。{@code maxIters} 是迭代上限：到顶后框架会再追加
+ *       一次"总结"模型调用，所以 maxIters=4 的墙上调用数上限是 5 次模型 + 4 次工具。</li>
+ * </ol>
+ */
+class SandboxToolLoopTest {
+
+    /**
+     * 框架注册工具时打 INFO、ReAct 生命周期可能打 debug：收进内存，裸跑输出保持只有测试自己的行。
+     */
+    private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
+
+    private Logger coreLogger;
+
+    @BeforeEach
+    void setUp() {
+        logs.start();
+        coreLogger = (Logger) LoggerFactory.getLogger("io.agentscope.core");
+        coreLogger.addAppender(logs);
+        coreLogger.setAdditive(false);
+    }
+
+    @AfterEach
+    void tearDown() {
+        coreLogger.detachAppender(logs);
+        coreLogger.setAdditive(true);
+        logs.stop();
+    }
+
+    /** 第一轮 tool_use、第二轮正文的脚本化模型。 */
+    private static final class ScriptedModel implements Model {
+
+        final AtomicInteger calls = new AtomicInteger();
+
+        final List<Integer> roundSizes = new ArrayList<>();
+
+        @Override
+        public Flux<ChatResponse> stream(List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            int round = calls.incrementAndGet();
+            roundSizes.add(messages.size());
+            ChatResponse response;
+            if (round == 1) {
+                // content 是入参的 JSON 文本：框架执行工具前校验的是它，不是 input（见类注释第 1 条）
+                Map<String, Object> args = Map.of("command", "python3 -c 'print(6*7)'");
+                ContentBlock toolUse = ToolUseBlock.builder().id("call-1").name("sandbox_exec")
+                    .input(args).content(JSONUtil.toJsonStr(args)).build();
+                response = ChatResponse.builder()
+                    .id("r1").content(List.of(toolUse)).finishReason("tool_calls").build();
+            }
+            else {
+                response = ChatResponse.builder()
+                    .id("r2")
+                    .content(List.of(TextBlock.builder().text("算出来了：42").build()))
+                    .finishReason("stop").build();
+            }
+            return Flux.just(response);
+        }
+
+        @Override
+        public String getModelName() {
+            return "scripted";
+        }
+    }
+
+    private static Sandbox running() {
+        Sandbox sandbox = new Sandbox();
+        sandbox.setId(9L);
+        sandbox.setAgentId(3L);
+        sandbox.setState(SandboxStates.RUNNING);
+        sandbox.setExpiresAt(LocalDateTime.now().plusMinutes(30));
+        return sandbox;
+    }
+
+    private static Agent agent() {
+        Agent agent = new Agent();
+        agent.setId(3L);
+        agent.setUserId(1L);
+        agent.setName("小联");
+        agent.setSystemPrompt("你是个爱动手的智能体。");
+        return agent;
+    }
+
+    @Test
+    void 模型发起tool_use时工具真被执行且正文回得来() {
+        SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
+        when(lifecycle.acquire(anyLong(), anyLong(), anyLong())).thenReturn(running());
+        when(lifecycle.exec(any(Sandbox.class), anyString(), any())).thenReturn(new ExecResult(0, "42", "", false));
+
+        ScriptedModel model = new ScriptedModel();
+        Toolkit toolkit = new SandboxToolFactory(lifecycle)
+            .forTask(agent(), new SandboxCallContext(3L, 1L, 7L, "665f0c"));
+        try (ReActAgent reactAgent = ReActAgent.builder()
+            .name("palink-agent-3")
+            .sysPrompt("你是个爱动手的智能体。")
+            .model(model)
+            .toolkit(toolkit)
+            .maxIters(4)
+            .defaultSessionId("665f0c")
+            .stateStore(new InMemoryAgentStateStore())
+            .build()) {
+
+            Msg reply = reactAgent.call(
+                List.of(Msg.builder().role(MsgRole.USER).textContent("帮我算 6*7").build()),
+                RuntimeContext.builder().sessionId("665f0c").userId("1").build())
+                .block(Duration.ofSeconds(30));
+
+            assertThat(reply).isNotNull();
+            assertThat(reply.getTextContent()).contains("42");
+        }
+
+        verify(lifecycle, times(1)).exec(any(Sandbox.class),
+            org.mockito.ArgumentMatchers.eq("python3 -c 'print(6*7)'"), any());
+        assertThat(model.calls.get()).isEqualTo(2);
+        // 第二轮的消息比第一轮多：工具结果真的进了上下文，不是模型凭空自说自话
+        assertThat(model.roundSizes.get(1)).isGreaterThan(model.roundSizes.get(0));
+    }
+
+    @Test
+    void 工具不可见时模型拿不到sandbox_exec这个schema() {
+        SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
+        Agent denied = agent();
+        denied.setToolsDeny("sandbox_exec,sandbox_write_file,sandbox_read_file,sandbox_list_files");
+
+        Toolkit toolkit = new SandboxToolFactory(lifecycle).forTask(denied,
+            new SandboxCallContext(3L, 1L, 7L, "665f0c"));
+
+        assertThat(toolkit.getToolNames()).isEmpty();
+    }
+}
