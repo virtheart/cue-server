@@ -59,4 +59,26 @@ public class SandboxUnavailableException extends SandboxFailureException {
     public SandboxUnavailableException(Reason reason, String agentPath, int httpStatus, String message) {
         this(reason, agentPath, httpStatus, message, null);
     }
+
+    /**
+     * 生命周期（Task 13）自己拒掉的那一档：架构准入不过、池里没有合格候选、1:1 占位被抢走、
+     * 这一行已被并发改走、沙盒已终态。这些都在容器那条 HTTP 通道之外，所以固定
+     * {@link Reason#LIFECYCLE_REFUSAL}、没有 agent 路径也没有状态码。
+     *
+     * @param message 给人看的说明（要落进 {@code stop_reason}，得说清是哪个镜像/哪一行）
+     */
+    public SandboxUnavailableException(String message) {
+        this(Reason.LIFECYCLE_REFUSAL, null, NO_HTTP_STATUS, message, null);
+    }
+
+    /**
+     * 同上一条，并把底层原因留在 cause 上——结构化字段不许被消息字串替换掉：
+     * 例如 {@code ClusterExhaustedException.shortfalls()} 还在，Task 15 要分档就 instanceof 去取。
+     *
+     * @param message 给人看的说明
+     * @param cause   底层原因
+     */
+    public SandboxUnavailableException(String message, Throwable cause) {
+        this(Reason.LIFECYCLE_REFUSAL, null, NO_HTTP_STATUS, message, cause);
+    }
 }

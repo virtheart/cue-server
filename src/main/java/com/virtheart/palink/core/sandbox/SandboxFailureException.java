@@ -53,7 +53,16 @@ public abstract class SandboxFailureException extends RuntimeException {
         RESPONSE_TOO_LARGE,
 
         /** agent 明确拒了这条指令（4xx 且形状来自容器里的 agent）。 */
-        INSTRUCTION_REJECTED
+        INSTRUCTION_REJECTED,
+
+        /**
+         * 生命周期（Task 13）自己拒掉的，压根没走到容器那条 HTTP 通道：镜像架构准入不过、
+         * 集群池里没有合格候选、1:1 占位被并发的另一方抢走、这一行已被回收器改走、沙盒已终态。
+         *
+         * <p>单独一档而不是借用上面任何一个：那十个说的都是"传输链路的哪一段坏了"，
+         * 而这一档的处置是"改配置/等一等再来"，不是"修集群"。
+         */
+        LIFECYCLE_REFUSAL
     }
 
     /** 没有 HTTP 语义时 {@link #httpStatus()} 的值。 */
