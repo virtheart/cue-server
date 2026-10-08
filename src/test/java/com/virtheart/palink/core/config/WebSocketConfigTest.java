@@ -59,6 +59,15 @@ class WebSocketConfigTest {
         assertThat(SaTokenConfig.EXCLUDED_PATHS)
             .as("不排除的话 Sa-Token 的 MVC 拦截器会把握手当匿名请求顶掉；WS 不是控制器，加不了 @SaIgnore")
             .contains("/ws");
+        assertThat(SaTokenConfig.EXCLUDED_PATHS)
+            .as("六条既有排除路径必须仍在：掉一条只会以行为回归冒出来，比如丢 /error 后错误渲染变成 MVC 401")
+            .containsAll(List.of(
+                "/v3/api-docs",
+                "/v3/api-docs.yaml",
+                "/v3/api-docs/**",
+                "/swagger-ui.html",
+                "/swagger-ui/**",
+                "/error"));
     }
 
     @Test
