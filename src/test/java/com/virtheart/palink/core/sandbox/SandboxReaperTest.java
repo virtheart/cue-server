@@ -669,7 +669,7 @@ class SandboxReaperTest {
     }
 
     /**
-     * 扫描顺序是"正在停 → 对账 → 过期 → 卡住"。
+     * 扫描顺序是"正在停 → 对账 → 卡住 → 过期"（Ruling 60：卡住提到过期之前）。
      *
      * <p>"正在停"排第一：一行 RELEASING 同时也在 TTL 之外时，先按 RELEASED 收口才留得住那一行原来的
      * 停止原因，而不是让过期那一轮拿着一份先取好的旧结果把它写成 LOST。
@@ -678,9 +678,13 @@ class SandboxReaperTest {
      * {@code markTerminal} 在真库里落 0 行（{@code active_flag} 已经被第一次写拿走）——所以顺序决定了
      * 哪一句留得下。既过期又被驱逐的一行，"不在集群里（驱逐/OOMKilled），pod_uid=…"比"超时未回收"
      * 有信息量得多（后者把真实死因盖掉了），因此对账那一类必须先跑。
+     *
+     * <p>"卡住"排第三（Ruling 60）：它写 FAILED、"超时未回收"写 LOST，同一行两类都看见时同样只有先写的
+     * 那句留得下。一条 RESERVED/STARTING 的行过了 TTL 就说明它从来没起来过——"卡死…Pod 没能起来"
+     * 说清了这一点，而"超时未回收"把人指向 TTL 而不是建 Pod，信息量大的那一类先跑。
      */
     @Test
-    void 扫描顺序是正在停对账过期卡住() {
+    void 扫描顺序是正在停对账卡住过期() {
         var order = inOrder(mapper);
         when(mapper.selectReleasing()).thenReturn(scanned(row(SandboxStates.RELEASING,
             LocalDateTime.now().minusMinutes(1), 600, "")));
@@ -689,10 +693,39 @@ class SandboxReaperTest {
 
         order.verify(mapper).selectReleasing();
         order.verify(mapper).selectActiveRunning();
-        order.verify(mapper).selectExpired();
         order.verify(mapper).selectStuck(anyLong());
+        order.verify(mapper).selectExpired();
         verify(mapper).markTerminal(eq(5L), eq(SandboxStates.RELEASED), anyString());
         verify(mapper, never()).markTerminal(any(), eq(SandboxStates.LOST), anyString());
+    }
+
+    /**
+     * 新顺序（Ruling 60）的实际后果：一行 RESERVED/STARTING <b>既</b>过了 TTL <b>又</b>超过卡死阈值时，
+     * 落进 {@code stop_reason} 的是"卡死…Pod 没能起来"（FAILED），不是"超时未回收（expires_at 已过）"。
+     * 后者把真实死因盖成"没人来停"，运维按它只会去查 TTL 不会去查建 Pod。
+     *
+     * <p>桩按真库的形状给：两类扫描交出的都是<b>扫描那一刻</b>的旧快照（所以两类都看见这一行），
+     * 第二次 {@code markTerminal} 覆写成返回 0 行——那正是 {@code active_flag = 1} 在那一刻的作用。
+     */
+    @Test
+    void 既过期又卡死的那行留下的是卡死那句而不是超时未回收() {
+        Sandbox swept = row(SandboxStates.STARTING, LocalDateTime.now().minusMinutes(1),
+            DEFAULT_STUCK_THRESHOLD + 1);
+        scanned(swept);                     // 账本里就这一行：重读时原样还回，两类都该收它
+        when(mapper.selectStuck(anyLong())).thenReturn(List.of(swept));
+        when(mapper.selectExpired()).thenReturn(List.of(swept));
+        when(mapper.markTerminal(any(), anyString(), anyString())).thenReturn(1, 0);
+
+        reaper.sweep();
+
+        ArgumentCaptor<String> written = ArgumentCaptor.forClass(String.class);
+        verify(mapper, times(2)).markTerminal(eq(5L), anyString(), written.capture());
+        assertThat(written.getAllValues().get(0))
+            .as("第一句才是落得下的那一句（第二次在真库里落 0 行）")
+            .contains("卡死").contains("Pod 没能起来");
+        assertThat(written.getAllValues().get(1)).contains("超时未回收");
+        verify(mapper).markTerminal(eq(5L), eq(SandboxStates.FAILED), anyString());
+        verify(mapper, times(1)).markTerminal(eq(5L), eq(SandboxStates.LOST), anyString());
     }
 
     /**

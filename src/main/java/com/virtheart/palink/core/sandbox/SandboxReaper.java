@@ -121,7 +121,7 @@ public class SandboxReaper {
     }
 
     /**
-     * 一轮扫描：四类各一轮，顺序是"正在停 → 对账 → 过期 → 卡住"。
+     * 一轮扫描：四类各一轮，顺序是"正在停 → 对账 → 卡住 → 过期"。
      *
      * <p>RELEASING 排第一不是为了快，而是为了<b>不让过期那一轮拿一份先取好的旧结果把它写成 LOST</b>：
      * 一行 RELEASING 同时也在 TTL 之外时，先按 RELEASED 收口才能留住那一行原来的停止原因
@@ -132,6 +132,11 @@ public class SandboxReaper {
      * LOST</b>，谁先写谁留得下。一行既过期又已经被驱逐时，"账上 RUNNING 但 Pod 已不在集群里
      * （驱逐/OOMKilled/被删），pod_uid=…"明显比"超时未回收"有信息量——后者把真实死因盖成了"没人来停"，
      * 而运维按它只会去查 TTL 不会去查节点。所以让信息量大的那一类先动同一行。
+     *
+     * <p>卡住排第三、过期垫底（Ruling 60）：卡住写 FAILED、过期写 LOST，同一行两类都看见时仍然只有先写
+     * 的那句留得下。一条 RESERVED/STARTING 的行过了 TTL 就说明它<b>从来没起来过</b>——
+     * "卡死…Pod 没能起来"说清了这一点，而"超时未回收"把人指向 TTL 而不是建 Pod；按上面那条
+     * "信息量大的先动同一行"的既定原则，卡死那一类要先于过期那一类跑。
      *
      * <p>间隔见 {@code palink.sandbox.reaper-interval-ms}（首轮与两轮之间共用这一个旋钮，
      * 与 Task 9 停轮询用的是同一种停法：门控测试上下文把它推到一小时）。
@@ -148,10 +153,10 @@ public class SandboxReaper {
                     + sandbox.getPodUid());
             }
         });
-        forEachRow(rows("过期", sandboxMapper::selectExpired),
-            sandbox -> settle(sandbox, SandboxStates.LOST, "超时未回收（expires_at 已过）"));
         forEachRow(rows("卡住", () -> sandboxMapper.selectStuck(stuckThresholdSeconds)), sandbox -> settle(sandbox,
             SandboxStates.FAILED, sandbox.getState() + " 卡死超过 " + stuckThresholdSeconds + " 秒，Pod 没能起来"));
+        forEachRow(rows("过期", sandboxMapper::selectExpired),
+            sandbox -> settle(sandbox, SandboxStates.LOST, "超时未回收（expires_at 已过）"));
     }
 
     /**

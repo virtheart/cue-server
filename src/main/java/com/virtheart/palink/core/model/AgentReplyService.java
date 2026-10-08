@@ -68,9 +68,16 @@ public class AgentReplyService implements AgentRunner {
      * <p>可注入（Ruling 62/65），默认值<b>仍是 120</b>：一条真踩到它的轮次多半是模型在沙盒里绕圈，
      * 早停比让用户多等四分钟好；预算该不该重算的结论写在类注释里。字段初值只服务不经 Spring 的
      * 直接构造（单测），与注解默认值是同一个数。
+     *
+     * <p>0/负数<b>不许</b>原样传下去：那会让每一轮都在 0 秒处当场超时，而启动与运行日志里一个字都
+     * 看不见。用的时候一律经 {@link #clampReplyTimeoutSeconds} 夹到 {@link #MIN_REPLY_TIMEOUT_SECONDS}
+     * 秒（与 {@code Fabric8SandboxGateway.clampExecTimeout} 是同一种处置）。
      */
     @Value("${palink.agent.reply-timeout-seconds:120}")
     private long replyTimeoutSeconds = 120;
+
+    /** 整圈预算的下限：0/负数一律夹到它，别让"每一轮都当场超时"变成没有日志的静默失败。 */
+    static final long MIN_REPLY_TIMEOUT_SECONDS = 1L;
 
     /** 一轮任务里最多的工具往返次数。超了就直接收尾：模型在沙盒里绕圈时，越早停越省 token。 */
     private static final int MAX_TOOL_ITERS = 4;
@@ -153,7 +160,7 @@ public class AgentReplyService implements AgentRunner {
             Msg reply = reactAgent.call(messages, RuntimeContext.builder()
                 .sessionId(task.getConversationId())
                 .userId(String.valueOf(task.getUserId()))
-                .build()).block(Duration.ofSeconds(replyTimeoutSeconds));
+                .build()).block(Duration.ofSeconds(clampReplyTimeoutSeconds(replyTimeoutSeconds)));
 
             String text = reply == null ? null : reply.getTextContent();
             if (StrUtil.isBlank(text)) {
@@ -181,6 +188,17 @@ public class AgentReplyService implements AgentRunner {
             return "[" + row.getString("type") + "] " + content;
         }
         return content;
+    }
+
+    /**
+     * 把预算夹到合法下界：0/负数原样进 {@code block(..)} 时每一轮都在 0 秒处当场超时，
+     * 而日志里一个字都看不见——运维只会看见"这个模型怎么每次都超时"。
+     *
+     * @param timeoutSeconds 配置（或测试口子）给的秒数
+     * @return 不小于 {@link #MIN_REPLY_TIMEOUT_SECONDS} 的值
+     */
+    static long clampReplyTimeoutSeconds(long timeoutSeconds) {
+        return Math.max(MIN_REPLY_TIMEOUT_SECONDS, timeoutSeconds);
     }
 
     /**

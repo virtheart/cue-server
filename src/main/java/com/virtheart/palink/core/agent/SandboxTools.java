@@ -107,9 +107,11 @@ public class SandboxTools {
     public String exec(@ToolParam(name = "command", required = true,
         description = "一段 shell 脚本，例如 python3 -c 'print(6*7)'") String command,
         @ToolParam(name = "timeout_seconds", required = false,
-            description = "超时秒数，默认 60，上限 60") Integer timeoutSeconds) {
+            // 不写死数字：默认与上限都是服务端旋钮 palink.sandbox.exec-timeout-seconds 决定的，
+            // 抄一个 60 进来，旋钮一调这句话就当着模型的面撒谎
+            description = "超时秒数；省略用服务端配置的默认值，给得比配置上限大也会被钳到上限") Integer timeoutSeconds) {
         return guard("sandbox_exec", () -> {
-            Sandbox sandbox = sandbox();
+            Sandbox sandbox = sandbox("sandbox_exec");
             ExecResult result = lifecycle.exec(sandbox, command,
                 timeoutSeconds == null ? null : timeoutSeconds.longValue());
             JSONObject json = new JSONObject()
@@ -138,7 +140,7 @@ public class SandboxTools {
         description = "相对路径，例如 src/main.py；不允许越出工作目录") String path,
         @ToolParam(name = "content", required = true, description = "文件内容") String content) {
         return guard("sandbox_write_file", () -> {
-            lifecycle.writeFile(sandbox(), path, content);
+            lifecycle.writeFile(sandbox("sandbox_write_file"), path, content);
             // 报"字节"就要真是字节：String.length() 对 CJK 数的是 UTF-16 码元，写出去会平白少一半
             return new JSONObject().set("ok", true).set("path", path)
                 .set("bytes", content.getBytes(StandardCharsets.UTF_8).length);
@@ -159,7 +161,7 @@ public class SandboxTools {
     public String readFile(@ToolParam(name = "path", required = true,
         description = "相对路径，例如 src/main.py") String path) {
         return guard("sandbox_read_file", () -> {
-            FileContent file = lifecycle.readFile(sandbox(), path);
+            FileContent file = lifecycle.readFile(sandbox("sandbox_read_file"), path);
             JSONObject json = new JSONObject().set("ok", true).set("path", path)
                 .set("content", file.content()).set("truncated", file.truncated());
             if (file.truncated()) {
@@ -181,7 +183,7 @@ public class SandboxTools {
         description = "相对目录，默认 .") String path) {
         return guard("sandbox_list_files", () -> {
             String dir = path == null ? "." : path;
-            FileListing listing = lifecycle.listFiles(sandbox(), dir);
+            FileListing listing = lifecycle.listFiles(sandbox("sandbox_list_files"), dir);
             JSONObject json = new JSONObject().set("ok", true).set("path", dir)
                 .set("entries", listing.entries().stream()
                     .map(entry -> new JSONObject().set("name", entry.name())
@@ -209,17 +211,21 @@ public class SandboxTools {
      * 失败的 acquire 同样缓存（{@code LIFECYCLE_REFUSAL} 多半是"稍后再来"，
      * 轮中重试成功同样会重建 Pod），整轮复用同一条失败。
      *
+     * <p>负缓存的那条失败只在<b>缓存那一刻</b>记一次日志（{@link #logUnavailable}）：整轮里每次工具调用
+     * 都会复用同一条失败，日志跟着每次调用重刷就是"模型每调一次工具来一行 WARN"（复核的 minor）。
+     *
+     * @param toolName 是哪个工具触发的 acquire（日志里点名用；四个工具的调用点各自传自己的字面名）
      * @return 沙盒行
      * @throws SandboxUnavailableException 首次 acquire 失败的那一条，之后每次原样复用
      */
-    private Sandbox sandbox() {
+    private Sandbox sandbox(String toolName) {
         Sandbox cached = sandbox;
         if (cached != null) {
             return cached;
         }
         SandboxUnavailableException refused = acquireFailure;
         if (refused != null) {
-            throw refused;
+            throw refused;      // 复用路径静默：那一行日志已在缓存那一刻记过（logUnavailable）
         }
         synchronized (this) {
             if (sandbox != null) {
@@ -233,6 +239,8 @@ public class SandboxTools {
             }
             catch (SandboxUnavailableException ex) {
                 acquireFailure = ex;
+                // 负缓存的账只在这里结一次：之后每一次复用都不再经过本行
+                logUnavailable(toolName, ex);
                 throw ex;
             }
             return sandbox;
@@ -270,6 +278,10 @@ public class SandboxTools {
      *
      * <p>分档只看 {@code reason()}，不看消息：字串会随措辞变，编码不会。
      *
+     * <p>日志：缓存的那一条 acquire 失败（{@code acquireFailure}）跳过这一处的 {@link #logUnavailable}
+     * ——它在 {@link #sandbox(String)} 缓存那一刻已经记过一次，整轮里每次工具调用都复用同一条失败，
+     * 再记就是"模型每调一次工具刷一行 WARN"。一次性的失败（执行途中的 5xx 等）照常每次记。
+     *
      * @param toolName 哪条工具
      * @param ex       沙箱失败（两档的共同父类）
      * @return {@code {ok:false, reason, detail[, retryable]}}
@@ -293,19 +305,34 @@ public class SandboxTools {
             }
             return json;
         }
+        if (ex != acquireFailure) {
+            logUnavailable(toolName, ex);
+        }
         if (ex.reason() == SandboxFailureException.Reason.LIFECYCLE_REFUSAL) {
             // 这一档是"配置/稍后再来"（资源池没余量、镜像架构准入、并发占位、行被并发改走），
             // 不是集群坏了：模型侧的措辞要指向"等一等/换做法"，运维侧的日志要点出这是配置面
-            log.warn("沙盒暂时起不来（生命周期拒绝：配置/稍后再来，不是集群故障）tool={} agent={} detail={}",
-                toolName, context.agentId(), ex.getMessage());
             return new JSONObject().set("ok", false).set("reason", "SANDBOX_UNAVAILABLE")
                 .set("detail", ex.getMessage()
                     + "（这不是你的指令的问题，是沙盒环境暂时起不来：稍后再试，或者换一种不依赖沙盒的做法完成）");
         }
         // 沙箱级（5xx/传输/响应失配…）：只上报、不重建——"Pod 真没了"由回收器对账认定（spec §3.3）
-        log.warn("沙箱不可用（只上报，不重建）tool={} agent={} reason={} status={}", toolName,
-            context.agentId(), ex.reason(), ex.httpStatus(), ex);
         return new JSONObject().set("ok", false)
             .set("reason", "SANDBOX_UNAVAILABLE").set("detail", ex.getMessage());
+    }
+
+    /**
+     * 沙箱失败的日志口径：生命周期拒绝与其余沙箱级各说各的（措辞见下）。
+     *
+     * @param toolName 哪条工具触发的
+     * @param ex       沙箱失败
+     */
+    private void logUnavailable(String toolName, SandboxFailureException ex) {
+        if (ex.reason() == SandboxFailureException.Reason.LIFECYCLE_REFUSAL) {
+            log.warn("沙盒暂时起不来（生命周期拒绝：配置/稍后再来，不是集群故障）tool={} agent={} detail={}",
+                toolName, context.agentId(), ex.getMessage());
+            return;
+        }
+        log.warn("沙箱不可用（只上报，不重建）tool={} agent={} reason={} status={}", toolName,
+            context.agentId(), ex.reason(), ex.httpStatus(), ex);
     }
 }

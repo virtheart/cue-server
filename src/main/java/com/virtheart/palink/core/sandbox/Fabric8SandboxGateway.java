@@ -71,12 +71,15 @@ import java.util.function.Supplier;
  * （{@link #agentChannel}），K8s 的 DSL 仍旧用父客户端、重试不动。派生是廉价的——
  * {@code copy(client)} 之后 {@code build()} 复用父客户端的 Vert.x 连接池与全部拦截器
  * （凭据、impersonation、token 刷新都在拦截器那一侧，与这里换的标签无关），只换一个标签；
- * {@code WeakHashMap} 按基础 HttpClient 缓存，集群客户端换代后不会留下尾巴。
+ * 执行通道按基础 HttpClient 缓存在 {@link #agentChannels} 里，<b>那张 WeakHashMap 不会自清</b>——
+ * 派生的客户端强引用着它的基础键，条目只在整张 map 被丢掉或清空时才消失，集群每换代一次多留一条
+ * （增长以客户端世代数为界）。
  * 重试次数取 0 而不是"关掉某个开关"：{@code ExponentialBackoffIntervalCalculator.shouldRetry}
  * 的判据是 {@code maxRetries < 0 || attempt < maxRetries}，0 走第二个分支即"永不重试"，
  * <b>而 -1 是"无限重试"</b>——这一条由 {@code AgentChannelRetryTest} 用真 vertx 客户端加真本地服务器钉住
  * （同一个 500：零重试那份收到 1 次请求，限 3 次那份收到 4 次）。超时那一路还会 {@code future.cancel(true)}：
- * 不保证撤回已经在线路上的那一次，但它不会再排进下一轮。
+ * 取消的就是在飞的那一个 future（撤回不了已经在线路上的那一次）——重试上限已经是 0，
+ * 本就没有"下一轮"可以让它去阻止。
  *
  * <p><b>凭据这件事已经现场证实（本计划唯一的未知项，2026-10-08 在 orbstack 上跑的 Step 5 探针，
  * 探针 Pod 一律叫 {@code sbx-probe-*}，跑完连命名空间一起删）</b>：
@@ -123,7 +126,8 @@ import java.util.function.Supplier;
  *       以及 API Server 自己回的话（{@code {"kind":"Status",…}}：Pod 不在 / 凭据不对 /
  *       RBAC 不给 {@code pods/proxy}）。
  *       <b>2xx 也在这套校验之内</b>（{@link #post} 返回的就是校验过的对象）：200 而 body 不是 JSON 对象、
- *       是 HTML、是数组、是 K8s 的 Status、少了这一条路径本该有的键，或者 {@code entries} 里混了非对象——
+ *       是 HTML、是数组、是 K8s 的 Status、少了这一条路径本该有的键、{@code entries} 里混了非对象，
+ *       或者 {@code exit_code} 不是数字（字符串 {@code "0"} 不许被静默转成一次"成功执行"）——
  *       一律沙箱级，不会以 {@code JSONException}／{@code ClassCastException} 逃出这两档。
  *       特别地，<b>200 + {@code kind:"Status"} 不算一次成功的执行</b>：那是 API Server 或中间某层
  *       替 Pod 答的话，沿旧写法它会变成 {@code exit_code=-1} 的"成功结果"——模型看见的是
@@ -227,9 +231,11 @@ public class Fabric8SandboxGateway implements SandboxGateway {
     /**
      * 零重试的执行通道，按基础 HttpClient 缓存。
      *
-     * <p>弱键：{@code K8sClientFactory} 按 {@code conn_code + update_time} 换客户端并关掉旧的，
-     * 用强引用键就等于这里再留一份旧客户端的尾巴。派生客户端与父客户端共享连接池和 closed 标志，
-     * 本类不 close 它（父客户端关掉时它一起关掉）。
+     * <p>{@code K8sClientFactory} 按 {@code conn_code + update_time} 换客户端并关掉旧的，这张 map 因此用
+     * {@code WeakHashMap}——但<b>别把它读成"会自清"</b>：派生的客户端强引用着它的基础键，
+     * 条目只在整张 map 被丢掉或清空时才消失；集群每换代一次多留一条，增长以客户端世代数为界
+     * （换代本来就少，这点滞留不成问题，别当缓存泄漏去改结构）。
+     * 派生客户端与父客户端共享连接池和 closed 标志，本类不 close 它（父客户端关掉时它一起关掉）。
      */
     private final Map<HttpClient, HttpClient> agentChannels =
         Collections.synchronizedMap(new WeakHashMap<>());
@@ -456,10 +462,18 @@ public class Fabric8SandboxGateway implements SandboxGateway {
         JSONObject json = requireKey(cluster, handle, agentPath,
             post(cluster, handle, agentPath, body.toString(), containerSeconds + TIMEOUT_SLACK_SECONDS),
             "exit_code");
+        // 类型也要验：getInt(.., -1) 会把字符串 "0" 静默转成 0（"假成功"从另一扇门进来——
+        // 模型看见"命令跑了，退出码 0"），把 "abc"/数组/null 一律降成 -1（看见"跑了但没结果"）。
+        // 形状不对按 BAD_ENVELOPE 处置，与 entries 里混进非对象同一条路。
+        Object exitCode = json.get("exit_code");
+        if (!(exitCode instanceof Number number)) {
+            throw badEnvelope(cluster, handle, agentPath,
+                "exit_code 不是数字：" + summary(String.valueOf(exitCode)), null);
+        }
         // 网关自己再限一层：agent 的 64 KiB 是字段值上限，线路上的字节数还要被 ensure_ascii 顶大一截
         Clip stdout = clipBytes(json.getStr("stdout", ""), properties.getStdoutLimitBytes());
         Clip stderr = clipBytes(json.getStr("stderr", ""), properties.getStdoutLimitBytes());
-        return new ExecResult(json.getInt("exit_code", -1), stdout.text(), stderr.text(),
+        return new ExecResult(number.intValue(), stdout.text(), stderr.text(),
             json.getBool("truncated", false) || stdout.truncated() || stderr.truncated());
     }
 
@@ -1023,8 +1037,9 @@ public class Fabric8SandboxGateway implements SandboxGateway {
      *
      * <p>单独成函数有两个理由：一是 {@link #send} 那一段读起来只剩"拼装并发送"，等与取消归在这一处；
      * 二是"超时后必须 cancel"这条断言用 0 秒等待就能测，不必在测试里真等 5 秒。
-     * {@code cancel(true)} 不保证撤回已经在线路上的那一次请求，但它保证不会再排进下一轮——
-     * 我们已经宣布这个沙箱不干了，后台还在往同一个容器里发东西是不可接受的。
+     * {@code cancel(true)} 取消的是在飞的那一个 future（撤回不了已经在线路上的那一次）；
+     * 重试上限已经是 0，本就没有"下一轮"可以让它去阻止——防重发的是 {@link #agentChannel} 那个
+     * 零重试标签，cancel 管的是"这一次调用当场有个了结"。
      *
      * @param future      已经在飞的那一次请求
      * @param waitSeconds 本侧等待秒数

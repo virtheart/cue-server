@@ -1,5 +1,6 @@
 package com.virtheart.palink.core.agent;
 
+import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -273,7 +274,7 @@ class SandboxToolsTest {
 
         // 复现框架的默认形状：ToolkitConfig.parallel 默认为 true（2.0.3 源码实测），一整批
         // concurrencySafe 的读工具会被 Flux.mergeSequential 并排跑。这里不靠框架调度，直接让两个
-        // 线程压 sandbox() 的 check-then-set——同一扇竞态窗口，但闸门能确定地摆出来。
+        // 线程压 sandbox(String) 的 check-then-set——同一扇竞态窗口，但闸门能确定地摆出来。
         AtomicReference<String> firstResult = new AtomicReference<>();
         AtomicReference<String> secondResult = new AtomicReference<>();
         Thread first = new Thread(() -> firstResult.set(tools.readFile("a.txt")), "sandbox-read-a");
@@ -333,6 +334,38 @@ class SandboxToolsTest {
         // 第二次调用不许再试 acquire——重试成功就等于在轮中悄悄重建了一个 Pod
         verify(lifecycle, times(1)).acquire(anyLong(), anyLong(), anyLong());
         verify(lifecycle, never()).readFile(any(Sandbox.class), anyString());
+    }
+
+    /**
+     * 负缓存只记一条日志（复核 minor）：acquire 失败被缓存之后，整轮里每次工具调用都会复用同一条失败，
+     * 而 WARN 不许跟着每次调用重刷——一次 acquire 失败在模型侧就是"每调一次工具就来一行"，
+     * 日志被冲成噪声。返回值一字不变：每一次都还是 {@code {ok:false, reason:"SANDBOX_UNAVAILABLE", …}}。
+     */
+    @Test
+    void 缓存的acquire失败整轮只记一条WARN而每次调用都还回结构化失败() {
+        SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
+        when(lifecycle.acquire(anyLong(), anyLong(), anyLong()))
+            .thenThrow(new SandboxUnavailableException("集群池资源不足：orbstack 可用 0毫核/0MB"));
+        SandboxTools tools = new SandboxTools(lifecycle,
+            new SandboxCallContext(3L, 1L, 7L, "665f0c"), ALL);
+
+        JSONObject first = JSONUtil.parseObj(tools.readFile("a.txt"));
+        JSONObject second = JSONUtil.parseObj(tools.writeFile("b.txt", "x"));
+        JSONObject third = JSONUtil.parseObj(tools.exec("ls", null));
+
+        for (JSONObject json : List.of(first, second, third)) {
+            assertThat(json.getBool("ok")).isFalse();
+            assertThat(json.getStr("reason")).isEqualTo("SANDBOX_UNAVAILABLE");
+            assertThat(json.getStr("detail")).contains("集群池资源不足");
+        }
+        verify(lifecycle, times(1)).acquire(anyLong(), anyLong(), anyLong());
+
+        assertThat(logs.list.stream()
+            .filter(event -> event.getLevel() == Level.WARN)
+            .filter(event -> SandboxTools.class.getName().equals(event.getLoggerName()))
+            .map(ILoggingEvent::getFormattedMessage))
+            .as("缓存的那一条失败整轮只记一次：复用路径的每次调用都不许再刷一行")
+            .hasSize(1);
     }
 
     @Test

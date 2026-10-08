@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -381,5 +382,44 @@ class AgentReplyServiceTest {
 
         assertThat(injected).as("可注入的截止时间变成了常量？运维就再也调不动整轮预算了").isNotNull();
         assertThat(injected.value()).isEqualTo("${palink.agent.reply-timeout-seconds:120}");
+    }
+
+    /**
+     * 0/负数预算不许原样进 {@code block(..)}（复核 minor）：不夹的话每一轮都在 0 秒处当场超时，
+     * 而启动与运行日志里一个字都看不见——运维只会看见"这个模型怎么每次都超时"。
+     * 夹到 1 秒下限之后，同一轮 ReAct 拿到的是 1 秒的截止时间；用真跑一遍的墙上时间证明它进了 block，
+     * 而不是读一个数字（读数字的写法在"没夹、直接传 0"的实现下照样绿）。
+     */
+    @Test
+    void 预算被调成0时仍按1秒下限跑而不是当场超时() {
+        stubHistory();
+        when(modelFactory.create(any())).thenReturn(new HangingModel());
+        Sandbox sandbox = running();
+        when(lifecycle.acquire(3L, 1L, 7L)).thenReturn(sandbox);
+        when(lifecycle.exec(any(Sandbox.class), any(), any())).thenReturn(new ExecResult(0, "42", "", false));
+        when(lifecycle.currentFor(3L)).thenReturn(sandbox);
+        AgentReplyService service = service();
+        service.replyTimeoutSeconds(0L);
+
+        long startedAt = System.nanoTime();
+        assertThatThrownBy(() -> service.run(task()))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("Timeout on blocking read");
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+
+        // 没夹的写法：block(Duration.ZERO) 当场就抛，这一条会红在 500ms 的下界上
+        assertThat(elapsedMillis).as("0 秒预算真进了 block？那就当场超时了").isGreaterThanOrEqualTo(500L);
+        verify(lifecycle).release(sandbox, "");
+    }
+
+    /** 纯函数那一半：下限边界（同 {@code Fabric8SandboxGatewayTest} 对 clampExecTimeout 的测法）。 */
+    @Test
+    void 夹截止时间覆盖下界与正常值() {
+        assertThat(AgentReplyService.clampReplyTimeoutSeconds(0L))
+            .isEqualTo(AgentReplyService.MIN_REPLY_TIMEOUT_SECONDS);
+        assertThat(AgentReplyService.clampReplyTimeoutSeconds(-30L))
+            .as("字面 1，不是 MIN 的引用：引用常量的写法在两个常量一起被改小时照样绿")
+            .isEqualTo(1L);
+        assertThat(AgentReplyService.clampReplyTimeoutSeconds(120L)).isEqualTo(120L);
     }
 }

@@ -487,6 +487,27 @@ class Fabric8SandboxGatewayTest {
     }
 
     /**
+     * 另外两条文件路径的字面形状也要像 read 那样钉住（复核 minor）：{@code respond(..)}
+     * 那种"任何路径都答同一个"的夹具看不见写错的那一段（write 写成 writes、list 写成 ls 照样绿），
+     * 而这类拼错在真集群上以 404 收场——看起来很像"沙箱没起来"。
+     */
+    @Test
+    void 写入与列目录的字面路径各自钉住() {
+        Fixture fixture = new Fixture();
+        fixture.respond(200, "{\"ok\":true,\"entries\":[]}");
+        Fabric8SandboxGateway gateway = new Fabric8SandboxGateway(
+            cluster -> fixture.client, new SandboxProperties());
+
+        gateway.writeFile(cluster(), handle(), "a.txt", "x");
+        verify(fixture.request).timeout(30L, TimeUnit.SECONDS);
+        assertThat(fixture.lastUri()).endsWith("/proxy/files/write");
+
+        gateway.listFiles(cluster(), handle(), ".");
+        verify(fixture.request, times(2)).timeout(30L, TimeUnit.SECONDS);
+        assertThat(fixture.lastUri()).endsWith("/proxy/files/list");
+    }
+
+    /**
      * 复核的 Important 6（收掉上一版遗留 §7.3.1）：ready 之后的收敛窗口按<b>墙上时间</b>走。
      * 上一版按轮数计，每轮还带 5 秒 HTTP 等待，15 轮最坏是 90 秒而不是 15 秒——
      * 而 {@code SandboxGateway} 把那个数叫"等待上限"，Task 13 的 STARTING 预算照它算。
@@ -609,6 +630,40 @@ class Fabric8SandboxGatewayTest {
         assertThat(thrown).isNotNull();
         assertThat(thrown.reason()).isEqualTo(SandboxFailureException.Reason.API_SERVER_STATUS);
         assertThat(thrown).hasMessageContaining("not found").hasMessageContaining("不算一次成功执行");
+    }
+
+    /**
+     * {@code exit_code} 的<b>类型</b>也要验（复核 minor）：旧写法 {@code json.getInt("exit_code", -1)}
+     * 会静默降级——字符串 {@code "0"} 被 hutool 转成 0（"假成功"从另一扇门进来），
+     * 字符串 {@code "abc"}、数组、null 一律变成 -1（模型看见"命令跑了，退出码 -1"）。
+     * 形状不对就落 {@code BAD_ENVELOPE}，与 {@code entries} 里混进非对象同一条路。
+     */
+    @Test
+    void exit_code形状不对时落沙箱级而不是静默变成零或负一() {
+        Fixture fixture = new Fixture();
+        fixture.respond(200, "{\"exit_code\":\"0\",\"stdout\":\"\",\"stderr\":\"\"}");
+        Fabric8SandboxGateway gateway = new Fabric8SandboxGateway(
+            cluster -> fixture.client, new SandboxProperties());
+
+        SandboxUnavailableException thrown = catchThrowableOfType(
+            () -> gateway.exec(cluster(), handle(), "true", 5L), SandboxUnavailableException.class);
+        assertThat(thrown).isNotNull();
+        assertThat(thrown.reason()).isEqualTo(SandboxFailureException.Reason.BAD_ENVELOPE);
+        assertThat(thrown).hasMessageContaining("exit_code");
+
+        // 非数字字符串与数组：同一个"形状不对"档，不是 -1 的"成功结果"
+        fixture.respond(200, "{\"exit_code\":\"abc\",\"stdout\":\"\",\"stderr\":\"\"}");
+        assertThatThrownBy(() -> gateway.exec(cluster(), handle(), "true", 5L))
+            .isInstanceOf(SandboxUnavailableException.class)
+            .hasMessageContaining("exit_code");
+        fixture.respond(200, "{\"exit_code\":[1,2],\"stdout\":\"\",\"stderr\":\"\"}");
+        assertThatThrownBy(() -> gateway.exec(cluster(), handle(), "true", 5L))
+            .isInstanceOf(SandboxUnavailableException.class)
+            .hasMessageContaining("exit_code");
+
+        // 反面对照：数字形状照常放行
+        fixture.respond(200, "{\"exit_code\":3,\"stdout\":\"\",\"stderr\":\"\"}");
+        assertThat(gateway.exec(cluster(), handle(), "true", 5L).exitCode()).isEqualTo(3);
     }
 
     /** 2xx 的形状对、但少了 {@code exit_code}：同样是"不能当成一次成功的结果"。 */
