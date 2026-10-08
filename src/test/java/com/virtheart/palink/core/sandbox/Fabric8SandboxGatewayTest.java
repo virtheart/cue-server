@@ -852,6 +852,86 @@ class Fabric8SandboxGatewayTest {
         verify(fixture.scoped, times(2)).withName("sbx-a3-s9");
     }
 
+    /**
+     * Ruling 46：存在性只是三条判据里的第一条。被节点驱逐与 {@code OOMKilled} 的 Pod 对象<b>仍然存在</b>
+     * （phase 是 {@code Failed}），只按名字判"还在"就会把一个已经死掉的沙盒一直当成 RUNNING，
+     * 而它占着 {@code uk_agent_active} 的额度；{@code Succeeded} 同理（跑完就退出的镜像也在这个形状里）。
+     */
+    @Test
+    void podGone把Failed与Succeeded这两个终态phase算作没了() {
+        assertThat(podGoneFor("Failed")).as("驱逐/OOMKilled：对象还在但里面已经死了").isTrue();
+        assertThat(podGoneFor("Succeeded")).isTrue();
+        assertThat(podGoneFor("Running")).isFalse();
+        assertThat(podGoneFor("Pending")).as("还没调度完的沙盒不许被收成丢失").isFalse();
+    }
+
+    /**
+     * Ruling 46 第二条：同名而不同 uid = 我们那一个 Pod 已经没了，站在名字上的是另一个对象。
+     * 判成"还在"就等于让 Agent 继续往一个刚被重建过的容器里发命令（里面昨天装的依赖已经没了）。
+     */
+    @Test
+    void podGone认出同名但uid不同的那个Pod() {
+        Fixture fixture = new Fixture();
+        when(fixture.pod.get()).thenReturn(podWithUidAndPhase("uid-另一个Pod", "Running"));
+
+        assertThat(new Fabric8SandboxGateway(cluster -> fixture.client, new SandboxProperties())
+            .podGone(cluster(), handle())).isTrue();
+    }
+
+    /** uid 对得上时不许顺手判丢失——那正是"还在跑的那一个"。 */
+    @Test
+    void podGone在uid对得上且phase还在时判定为还在() {
+        Fixture fixture = new Fixture();
+        when(fixture.pod.get()).thenReturn(podWithUidAndPhase("uid-1", "Running"));
+
+        assertThat(new Fabric8SandboxGateway(cluster -> fixture.client, new SandboxProperties())
+            .podGone(cluster(), handle())).isFalse();
+    }
+
+    /**
+     * Ruling 46 的例外：{@code podUid} 是空串（老行、或 createPod 没交出 uid 的半成品行）时
+     * 压根没有可比的身份，<b>跳过</b> uid 比较，只按存在性与 phase 判。
+     * 拿空串去比 = 每一个这种行都判丢失，回收器就会把所有半成品沙盒收成 LOST。
+     */
+    @Test
+    void podGone在podUid为空串时跳过uid比较() {
+        Fixture fixture = new Fixture();
+        when(fixture.pod.get()).thenReturn(podWithUidAndPhase("uid-别的", "Running"));
+        SandboxHandle noUid = new SandboxHandle("palink-sandbox", "sbx-a3-s9", "");
+
+        assertThat(new Fabric8SandboxGateway(cluster -> fixture.client, new SandboxProperties())
+            .podGone(cluster(), noUid)).isFalse();
+        // 同一条行把 phase 换成 Failed 仍然要判丢失（跳过比较不等于跳过对账）
+        when(fixture.pod.get()).thenReturn(podWithUidAndPhase("uid-别的", "Failed"));
+        assertThat(new Fabric8SandboxGateway(cluster -> fixture.client, new SandboxProperties())
+            .podGone(cluster(), noUid)).isTrue();
+    }
+
+    /** 查到的对象缺 metadata/status（老服务端、被裁过列）时不许 NPE，也不许因此判丢失。 */
+    @Test
+    void podGone在metadata与status都缺时不判丢失() {
+        Fixture fixture = new Fixture();
+        when(fixture.pod.get()).thenReturn(new io.fabric8.kubernetes.api.model.Pod());
+
+        assertThat(new Fabric8SandboxGateway(cluster -> fixture.client, new SandboxProperties())
+            .podGone(cluster(), handle())).isFalse();
+    }
+
+    /** 按 phase 造一个同名同 uid 的 Pod，问一次 podGone。 */
+    private static boolean podGoneFor(String phase) {
+        Fixture fixture = new Fixture();
+        when(fixture.pod.get()).thenReturn(podWithUidAndPhase("uid-1", phase));
+        return new Fabric8SandboxGateway(cluster -> fixture.client, new SandboxProperties())
+            .podGone(cluster(), handle());
+    }
+
+    private static io.fabric8.kubernetes.api.model.Pod podWithUidAndPhase(String uid, String phase) {
+        return new io.fabric8.kubernetes.api.model.PodBuilder()
+            .withNewMetadata().withUid(uid).endMetadata()
+            .withNewStatus().withPhase(phase).endStatus()
+            .build();
+    }
+
     /** 建 Pod 用的是账本行（镜像/命名空间/Pod 名），UID 要带回来——没有它就对不了账。 */
     @Test
     void createPod用账本行建并把UID带回来() {

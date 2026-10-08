@@ -74,7 +74,10 @@ public interface SandboxGateway {
     /**
      * @param cluster 目标集群
      * @param handle  Pod 定位
-     * @return Pod 是否已经不在了（回收器对账用）
+     * @return Pod 是否已经不在了（回收器对账用）。判据是三条而不是"同名对象还在不在"（Ruling 46）：
+     *         查不到、{@code podUid} 非空而与查到的 uid 不等、查到的 phase 是 {@code Failed}/{@code Succeeded}
+     *         ——被驱逐或 {@code OOMKilled} 的 Pod 对象<strong>仍然存在</strong>，只看存在性会漏掉它。
+     *         详见 {@link Fabric8SandboxGateway#podGone(K8sCluster, SandboxHandle)}
      * @throws SandboxUnavailableException 问不成（RBAC、连接层）——返回 false 与抛异常是两回事：
      *                                     "确认还在"和"没确认成"不能混给回收器
      */

@@ -206,6 +206,17 @@ public class Fabric8SandboxGateway implements SandboxGateway {
     /** K8s 状态对象那个 {@code kind}：认它就能把"API Server 答的"和"agent 答的"分开。 */
     private static final String STATUS_KIND = "Status";
 
+    /**
+     * Pod 的两个终态 phase（{@link #podGone} 的第③条判据）。
+     *
+     * <p>用字符串而不是枚举：K8s 的 phase 本来就是开放字串（服务端加值不破坏客户端），
+     * 而 fabric8 7.8 没有给 Pod 的 phase 提供枚举常量。
+     */
+    private static final String PHASE_FAILED = "Failed";
+
+    /** 跑完就退出的那个终态 phase：容器不会一直在，账上也不该一直在。 */
+    private static final String PHASE_SUCCEEDED = "Succeeded";
+
     private final ClusterClient clients;
 
     private final SandboxProperties properties;
@@ -365,12 +376,48 @@ public class Fabric8SandboxGateway implements SandboxGateway {
             client.pods().inNamespace(handle.namespace()).withName(handle.podName()).delete());
     }
 
+    /**
+     * 对账的判据（Ruling 46，spec §6 那句"按 {@code pod_uid} 对账"在这里落地）。
+     *
+     * <p><b>三条，缺一不可</b>：①按名字查不到对象 → 没了；②{@code handle.podUid()} 非空而查到的
+     * {@code metadata.uid} 与它不等 → <b>我们那一个</b>没了（站在名字上的是另一个对象，
+     * 里面刚装的依赖已经不在）；③查到的 {@code status.phase} 是 {@code Failed} 或 {@code Succeeded} → 没了。
+     *
+     * <p>第③条为什么必需：<b>被节点驱逐与 {@code OOMKilled} 的 Pod 对象仍然存在</b>（phase 是
+     * {@code Failed}），只看"同名 Pod 还在不在"会把一个已经死掉的沙盒一直判成"还在"，
+     * 于是它占着 {@code uk_agent_active} 的额度而回收器（Task 14）永远收不到它——
+     * 这一条判据弱化成名字级检查，等于把兜底回收器最要紧的那两类漏掉。
+     * 第②条同理：驱逐后重建的同名 Pod 是"另一个容器"，认成原来那个就会把命令发进一个空环境里。
+     *
+     * <p>{@code podUid} 是<b>空串</b>时跳过第②条（老行、或 {@code createPod} 没交出 uid 的半成品行
+     * 根本没有可比的身份，只能靠存在性与 phase）；拿空串去比会把每一条这种行都判成丢失，
+     * 那是"误杀一个还在跑的沙盒"这一侧的错，不许犯。查到的对象缺 {@code metadata}/{@code status}
+     * 时同样只按能问到的那几条判。
+     *
+     * <p>问不成（RBAC、连接层）由 {@link #podCall} 抛沙箱级异常而不是退成 {@code false}：
+     * "确认还在"与"没确认成"在回收器那边是两个处置，混成一个就是把工作正常的沙盒判死。
+     *
+     * @param cluster 集群
+     * @param handle  Pod 定位（uid 可为空串）
+     * @return 我们那一个 Pod 是否已经不在集群里了
+     */
     @Override
     public boolean podGone(K8sCluster cluster, SandboxHandle handle) {
         KubernetesClient client = clientOf(cluster);
         Pod found = podCall(cluster, handle.namespace(), handle.podName(), "查询 Pod 是否还在", () ->
             client.pods().inNamespace(handle.namespace()).withName(handle.podName()).get());
-        return found == null;
+        if (found == null) {
+            return true;
+        }
+        String uid = found.getMetadata() == null ? null : found.getMetadata().getUid();
+        // uid 空串 = 这一行没有可比的身份（SandboxHandle 的契约），比较整条跳过而不是"比不上就算没了"
+        if (StrUtil.isNotBlank(handle.podUid()) && uid != null && !uid.equals(handle.podUid())) {
+            log.warn("集群 {} 里同名 Pod 的 uid 不是账上那一个：{}/{} 账上={} 查到={}，按丢失处理",
+                cluster.getConnCode(), handle.namespace(), handle.podName(), handle.podUid(), uid);
+            return true;
+        }
+        String phase = found.getStatus() == null ? null : found.getStatus().getPhase();
+        return PHASE_FAILED.equals(phase) || PHASE_SUCCEEDED.equals(phase);
     }
 
     @Override
