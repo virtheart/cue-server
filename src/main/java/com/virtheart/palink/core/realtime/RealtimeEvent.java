@@ -1,7 +1,9 @@
 package com.virtheart.palink.core.realtime;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import cn.hutool.json.JSONConfig;
+import cn.hutool.json.JSONUtil;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -16,14 +18,23 @@ import java.util.Map;
  */
 public record RealtimeEvent(String type, Map<String, Object> data) {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    /**
+     * hutool 的 JSONConfig 默认 {@code ignoreNullValue=true}（null 值整个键消失），
+     * 与旧 Jackson 口径（{@code "agentId":null} 显式写出）不同——data 里 agentId 可为 null，
+     * 显式 null 与缺键对客户端虽都按缺省处理，但这层的纪律是"值不变"，所以显式关掉。
+     */
+    private static final JSONConfig CONFIG = JSONConfig.create().setIgnoreNullValue(false);
 
     /**
      * @return 序列化后的 JSON；自伤形状在这里抛，由发送口兜
      */
     public String json() {
         try {
-            return MAPPER.writeValueAsString(Map.of("v", 1, "type", type, "data", data));
+            return JSONUtil.createObj(CONFIG)
+                .set("v", 1)
+                .set("type", type)
+                .set("data", data)
+                .toString();
         }
         catch (Exception ex) {
             throw new IllegalStateException("事件序列化失败 type=" + type, ex);
@@ -33,5 +44,32 @@ public record RealtimeEvent(String type, Map<String, Object> data) {
     /** @return pong 的 JSON（客户端 30 秒一个 ping，任何非 pong 回复都算异常） */
     public static String pongJson() {
         return "{\"v\":1,\"type\":\"pong\"}";
+    }
+
+    /**
+     * 新消息事件。{@code digest} 由调用方传入——MessageWriter 写会话行时算好的那一份，
+     * 别在这里重算（同一份口径只活在一个地方）。
+     *
+     * @param conversationId 会话 id（hex 字符串）
+     * @param seq            该消息在会话内的序号
+     * @param agentId        归属 Agent
+     * @param senderType     USER / AGENT / SYSTEM
+     * @param type           消息类型（TEXT/IMAGE/FILE/ORDER）
+     * @param digest         列表摘要（与 ConversationVO.lastDigest 同一份）
+     * @param lastMessageAt  事件发生时刻，epoch 毫秒
+     * @return 事件
+     */
+    public static RealtimeEvent messageCreated(String conversationId, long seq, Long agentId,
+                                               String senderType, String type, String digest,
+                                               long lastMessageAt) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("conversationId", conversationId);
+        data.put("seq", seq);
+        data.put("agentId", agentId);
+        data.put("senderType", senderType);
+        data.put("type", type);
+        data.put("digest", digest);
+        data.put("lastMessageAt", lastMessageAt);
+        return new RealtimeEvent("message.created", data);
     }
 }
