@@ -4,12 +4,9 @@ import cn.dev33.satoken.context.mock.SaTokenContextMockUtil;
 import cn.dev33.satoken.stp.StpUtil;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
-import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.virtheart.palink.core.realtime.RealtimeEvent;
 import com.virtheart.palink.core.realtime.RealtimePublisher;
 import com.virtheart.palink.core.realtime.TokenResolver;
-import com.virtheart.palink.entity.User;
-import com.virtheart.palink.mapper.UserMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -43,18 +40,24 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <pre>
  * cd CueServer
  * set -a; . ./.env; set +a
- * mvn -q -Dtest=RealtimeLiveTest -Dpalink.realtime.live=true test
+ * mvn -q -Dtest=RealtimeLiveTest -Dpalink.realtime.live=true -Dpalink.test.user-id=&lt;id&gt; test
  * </pre>
+ * {@code -Dpalink.test.user-id=<id>} <b>必填</b>：本类会给该账号 {@code StpUtil.login} 铸一把真会话，
+ * 而 {@code sa-token.is-concurrent=false} 会<b>顶掉该账号已有的会话</b>——所以<b>别用你正在登录的账号</b>
+ * （填一个库里没有的号也行：整条链路只碰 Redis 与内存 Hub，不查这个号在不在）；
+ * 跑完还会在 Redis 留一条 30 天期的 Sa-Token token（自会过期；这里不主动 logout——那又是"动一次线上会话"）。
  * 不带 {@code -Dpalink.realtime.live=true} 时整类跳过（{@link EnabledIfSystemProperty}）：
  * 裸 {@code mvn test} 里它是 SKIPPED，一行业务数据都不碰。
  *
- * <p><b>它证明什么</b>（替身单测证明不了的三件事）：
+ * <p><b>它证明什么</b>（替身单测证明不了的四件事）：
  * <ol>
  *   <li>没 {@code Authorization} 头的握手被<b>真容器</b>拒成 401——拦截器 → servlet 容器 → 真 WS 客户端异常，
  *       整条真路径；"连上了但收不到消息"是另一种形状，判据见下；</li>
  *   <li>{@code StpUtil.login} 在 Redis 铸出的真 token 能被<b>握手那条生产解析链</b>认回同一个 userId；</li>
  *   <li>带 token 连上后，{@link RealtimePublisher#publish} 的事件在 5 秒内落到真客户端，
- *       信封 {@code v/type/data} 里的 conversationId 与 seq 与发出的一字不差。</li>
+ *       信封 {@code v/type/data} 里的 conversationId 与 seq 与发出的一字不差；</li>
+ *   <li>连上后发 {@code {"v":1,"type":"ping"}} 能在真 WS 传输上换回 pong——handler 的 ping 判定
+ *       （"负载里包含 "ping" 记号"，不是整串相等）此前没有测试，这条把信封形状的 ping 钉在真链路上。</li>
  * </ol>
  *
  * <p><b>为什么"连不上"要判在 future 的异常上</b>：{@code StandardWebSocketClient} 把
@@ -68,7 +71,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p><b>它不做什么</b>：<b>不写任何业务行</b>——事件由 {@code publisher.publish} 直发，
  * 不走 {@code MessageWriter.append}（"写完即发"由 {@code MessageWriterRealtimeTest} 单测钉住，
  * 真库里的 append 由他的手动验收覆盖）。唯一的写入是 Sa-Token 在 Redis 里的 token 记录——铸 token 就是为了它。
- * 用户 id 默认读 {@code cue_user} 的第一行（只读），也可以在命令行用 {@code -Dpalink.test.user-id=<id>} 指定一个号。
+ * 用户 id 不猜：{@code -Dpalink.test.user-id} 缺了当场红（理由见跑法——默认读"库里第一行"等于把
+ * 他正在登录的那个账号列为头号候选来顶下线）。
  *
  * <p><b>为什么发事件前要等一拍 isOnline</b>：101 响应先于服务端的 {@code afterConnectionEstablished}
  * 里的 register 落定，连上就 publish 存在真实丢事件的窗口（Hub 里还没有这条 session）。
@@ -85,7 +89,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @EnabledIfSystemProperty(named = "palink.realtime.live", matches = "true")
 class RealtimeLiveTest {
 
-    /** 事件与握手都该在转瞬之间完成；5 秒是 brief 定的上限，两侧（收事件、等连接）共用它。 */
+    /** 事件、pong 与握手都该在转瞬之间完成；5 秒是 brief 定的上限，三处（收事件、收 pong、等连接）共用它。 */
     private static final long TIMEOUT_SECONDS = 5L;
 
     /** 等 Hub 登记这条连接的宽限：真实现是毫秒级，给 2 秒只为把"调度慢半拍"与"根本没登记"分开。 */
@@ -105,11 +109,8 @@ class RealtimeLiveTest {
     @Autowired
     private TokenResolver tokenResolver;
 
-    @Autowired
-    private UserMapper userMapper;
-
     @Test
-    void 没token连不上而带token连上后能收到事件() throws Exception {
+    void 没token连不上而带token连上后能收到事件与pong() throws Exception {
         long userId = resolveUserId();
         URI wsUri = URI.create("ws://127.0.0.1:" + port + "/ws");
         StandardWebSocketClient client = new StandardWebSocketClient();
@@ -193,6 +194,23 @@ class RealtimeLiveTest {
             assertThat(data.getLong("seq"))
                 .as("收到的 seq 必须与发出的一致——客户端拿它当拉增量的游标，错一个号就是漏一条消息")
                 .isEqualTo(SEQ);
+
+            // ---- 4) ping→pong：发一个带信封的 ping，5 秒内必须换回 pong ----
+            // 发 {"v":1,"type":"ping"} 而不是光秃秃的 "ping"：handler 的判定是"负载里包含 \"ping\" 记号"
+            // （不是整串相等），信封形状才是客户端的真实发法——也正因此，把 handler 改成"只认整串相等"会被这条咬红
+            session.sendMessage(new TextMessage("{\"v\":1,\"type\":\"ping\"}"));
+
+            String pong = collector.received.poll(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            assertThat(pong)
+                .as("5 秒内没收到 pong：handler 的 ping→pong 在真 WS 传输上没走通（事件能到、pong 不到＝坏在 handler 那段）")
+                .isNotNull();
+            // 原样打出来：pong 的字面量由 RealtimeEventTest 钉住，这里钉的是"真端口上的真往返"
+            System.out.println("RealtimeLiveTest 收到pong=" + pong);
+            JSONObject pongEnvelope = JSONUtil.parseObj(pong);
+            assertThat(pongEnvelope.getInt("v")).as("pong 信封版本位").isEqualTo(1);
+            assertThat(pongEnvelope.getStr("type"))
+                .as("客户端靠 pong 重置心跳计时；不是 pong 的回复会被当成异常")
+                .isEqualTo("pong");
         }
         finally {
             session.close(CloseStatus.NORMAL);
@@ -200,22 +218,19 @@ class RealtimeLiveTest {
     }
 
     /**
-     * 用户 id：优先 {@code -Dpalink.test.user-id}（想避开某个号时用），否则读 {@code cue_user} 的第一行。
+     * 用户 id：{@code -Dpalink.test.user-id} <b>必填</b>，缺失/空白直接红——不猜、不默认。
      *
-     * <p>只读一列 id：本类不需要用户名密码，也不需要走登录流程（密码散列不该进测试进程）。
-     * {@code last("LIMIT 1")} 是 MySQL 方言，测试里够用——重要的是"第一行"这个语义不带随机性。
+     * <p>这个号会被铸一把真登录会话，而 {@code sa-token.is-concurrent=false} 会顶掉它已有的会话：
+     * 之前默认读 {@code cue_user} 的第一行，等于把"正在登录的那个账号"列为头号候选来踢下线（Ruling 12）。
+     * 填一个库里没有的号也完全可用：整条链路只碰 Redis 与内存 Hub，不查这个号在不在。
      */
     private long resolveUserId() {
-        String override = System.getProperty("palink.test.user-id");
-        if (override != null && !override.isBlank()) {
-            return Long.parseLong(override);
+        String raw = System.getProperty("palink.test.user-id");
+        if (raw == null || raw.isBlank()) {
+            throw new AssertionError("-Dpalink.test.user-id=<id> 必填：这条测试会给该账号铸一把登录会话，"
+                + "is-concurrent=false 下会顶掉它已有的会话，别用你正在登录的账号");
         }
-        User first = userMapper.selectOne(Wrappers.<User>lambdaQuery()
-            .select(User::getId)
-            .orderByAsc(User::getId)
-            .last("LIMIT 1"));
-        assertThat(first).as("cue_user 里一行都没有：无从铸 token（或用 -Dpalink.test.user-id=<id> 指一个）").isNotNull();
-        return first.getId();
+        return Long.parseLong(raw);
     }
 
     /**

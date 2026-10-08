@@ -1,5 +1,6 @@
 package com.virtheart.palink.core.realtime;
 
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.server.ServerHttpRequest;
 import org.springframework.http.server.ServerHttpResponse;
@@ -36,6 +37,10 @@ public class RealtimeHandshakeInterceptor implements HandshakeInterceptor {
         Long userId = tokenResolver.userIdOf(request.getHeaders().getFirst("Authorization"));
         if (userId == null) {
             response.setStatusCode(HttpStatus.UNAUTHORIZED);
+            // RFC 9110：401 必须带至少一个 challenge（这里是 token 鉴权，用 Bearer）。
+            // 缺它时 JSR-356 客户端的报错是半截抱怨（"Failed to handle HTTP response code [401].
+            // Missing [WWW-Authenticate] header in response"）；带上它，拒绝才是客户端看得懂的错误。
+            response.getHeaders().set(HttpHeaders.WWW_AUTHENTICATE, "Bearer");
             return false;
         }
         attributes.put(USER_ID_ATTRIBUTE, userId);

@@ -34,21 +34,29 @@ class RealtimeHandshakeInterceptorTest {
     @Test
     void 没有Authorization头时401拒绝() {
         ServerHttpResponse response = mock(ServerHttpResponse.class);
+        HttpHeaders responseHeaders = stubResponseHeaders(response);
 
         boolean accepted = interceptor.beforeHandshake(requestWith(null), response, null, new HashMap<>());
 
         assertThat(accepted).isFalse();
         verify(response).setStatusCode(HttpStatus.UNAUTHORIZED);
+        assertThat(responseHeaders.getFirst(HttpHeaders.WWW_AUTHENTICATE))
+            .as("401 必须带 challenge 头（RFC 9110）：缺它时 JSR-356 客户端只给出半截抱怨，拒绝不是一个可读的错误")
+            .isEqualTo("Bearer");
     }
 
     @Test
     void 坏token同样401拒绝() {
         ServerHttpResponse response = mock(ServerHttpResponse.class);
+        HttpHeaders responseHeaders = stubResponseHeaders(response);
 
         boolean accepted = interceptor.beforeHandshake(requestWith("bad-token"), response, null, new HashMap<>());
 
         assertThat(accepted).isFalse();
         verify(response).setStatusCode(HttpStatus.UNAUTHORIZED);
+        assertThat(responseHeaders.getFirst(HttpHeaders.WWW_AUTHENTICATE))
+            .as("坏 token 与没 token 走同一个 401 分支，challenge 头不得漏")
+            .isEqualTo("Bearer");
     }
 
     @Test
@@ -62,6 +70,13 @@ class RealtimeHandshakeInterceptorTest {
         assertThat(attributes)
             .as("handler 按这个键读 userId 登记连接；键名对不上连接能建立但永远收不到事件")
             .containsEntry(RealtimeHandshakeInterceptor.USER_ID_ATTRIBUTE, 7L);
+    }
+
+    /** mock 的 {@code getHeaders()} 默认返回 null：挂一个真 HttpHeaders 上去，既当替身也当捕获器。 */
+    private static HttpHeaders stubResponseHeaders(ServerHttpResponse response) {
+        HttpHeaders headers = new HttpHeaders();
+        when(response.getHeaders()).thenReturn(headers);
+        return headers;
     }
 
     private static ServerHttpRequest requestWith(String token) {
