@@ -74,6 +74,8 @@ class SandboxPropertiesBindingTest {
         assertThat(bound.getPodReadyTimeoutSeconds()).isEqualTo(120L);
         assertThat(bound.getExecTimeoutSeconds()).isEqualTo(60L);
         assertThat(bound.getStdoutLimitBytes()).isEqualTo(65536);
-        assertThat(bound.getReaperIntervalMs()).isEqualTo(60_000L);
+        // 这里【不】断言扫描间隔：palink.sandbox.reaper-interval-ms 不是本类的字段，
+        // 它只被 @Scheduled 的占位符读（Ruling 50 删掉了那个没人读过的 reaperIntervalMs，
+        // 免得同一个数字留两套真相）。键名与 yaml 那一行的对账由 TaskPollerSchedulingTest 钉。
     }
 }

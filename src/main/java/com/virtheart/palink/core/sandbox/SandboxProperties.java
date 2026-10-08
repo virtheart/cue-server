@@ -38,9 +38,6 @@ public class SandboxProperties {
     /** stdout/stderr 各自截断上限，字节。 */
     private int stdoutLimitBytes = 64 * 1024;
 
-    /** 兜底扫描间隔毫秒。 */
-    private long reaperIntervalMs = 60_000L;
-
     /** 集群凭据主密钥，base64 编码的 32 字节。 */
     private String masterKey = "";
 }

@@ -51,6 +51,18 @@ import java.util.Objects;
  * 都会撞上"已经有一条活沙盒"（{@link #settleFailed} 与 {@link #settleReleasing} 里连
  * 写库自己失败都要单独记一条 ERROR，因为那意味着这个 Agent 被卡死了）。
  *
+ * <p><b>收尾路径上没有任何一次调用被允许换掉调用方正在抛的那个异常</b>（Ruling 34 定的口径，
+ * Ruling 45② 与 Ruling 51 逐处补齐这一层的其余站点）。这条规则管的是 best-effort 的清理调用：
+ * {@code release()} 里那次删除、{@code settleFailed} 里删半成品那次、{@code settleReleasing} 里
+ * "RELEASING 那一跳"和它后面那次删除——四处全都接 {@code Throwable} 而不是 {@code RuntimeException}。
+ * 差别不是形式：清理动作自己抛出 {@code Error}（缺类、{@code ExceptionInInitializerError}，
+ * 本计划已在 Task 12/13 见过真实形态）时，{@code catch (RuntimeException)} 放它逃出去，
+ * 运维拿到的栈就指向"删除/那一跳没成"，而真正坏掉的是创建或等就绪那一段；调用方在 {@code finally} 里
+ * 更糟——原始异常被整个替掉。这几处的处置都一样：记一条日志，然后继续收尾。
+ * （<b>还没并到这条口径的两处</b>：{@code release()} 里那两条账本写的 guard 仍只接
+ * {@code RuntimeException}，Ruling 40 说的"四条写一个都不许外抛"因此也缺 {@code Error} 那一半——
+ * 已记给下一轮裁定，本轮按 Ruling 51 的清单只动清理调用。）
+ *
  * <p><b>状态迁移全部走带前置条件的 {@code transition(id, from, to, …)}</b>，返回 0 就是
  * "被并发改走了"（回收器或另一个请求），当场不接管。{@code renewExpiresAt} 与
  * {@code markTerminal} 收的都是 {@code active_flag = 1}，返回值同样是"这行还归我管吗"——
@@ -289,7 +301,10 @@ public class SandboxLifecycle {
         try {
             gateway.deletePod(clusterOf(sandbox), handle(sandbox));
         }
-        catch (RuntimeException ex) {
+        catch (Throwable ex) {
+            // Ruling 51：这里也只接 RuntimeException 不够。删除是本方法尽力而为的一步，它自己抛出
+            // Error（缺类、ExceptionInInitializerError）时从调用方的 finally 里逃出去，
+            // 换掉的正是调用方要报的那个原始异常（口径同 Ruling 34/45②，见类注释那条规则）。
             log.warn("删 Pod 失败，交给兜底回收 id={} pod={}", sandbox.getId(), sandbox.getPodName(), ex);
         }
         int settled;
@@ -525,7 +540,10 @@ public class SandboxLifecycle {
             try {
                 gateway.deletePod(clusterOf(sandbox), handle);
             }
-            catch (RuntimeException exWhile) {
+            catch (Throwable exWhile) {
+                // Ruling 51：与 settleReleasing 里那两处（那一跳的 guard 与它后面那次删除）同一口径，
+                // Ruling 45② 补的是那一次删除。这一档的原始失败是 waitReady/createPod 那一条，
+                // 删除侧再炸出一个 Error 时从本方法逃出去就会顶掉它（类注释里那条规则）
                 log.warn("半成品 Pod 没删掉，交给兜底回收 id={} pod={}", sandbox.getId(),
                     sandbox.getPodName(), exWhile);
             }
@@ -567,9 +585,12 @@ public class SandboxLifecycle {
                 sandbox.setState(SandboxStates.RELEASING);
             }
         }
-        catch (RuntimeException exWhile) {
+        catch (Throwable exWhile) {
             // 这一档比 FAILED 温和：那一行还留在非终态里，而回收器收的正是非终态行——
             // 它按 expires_at 与 pod_name 就能把这件事对上，只是要等一轮。
+            // Ruling 51：这一跳的 guard 从 Ruling 45③ 起才有测试，而它接的级别原先是
+            // RuntimeException——语句自己抛出 Error（缺类那一档）时从这里逃出去，
+            // 顶掉的是 start() 承诺原样抛出的原始失败（口径同类注释那条规则）。
             log.error("沙盒 {} 没能转成 RELEASING：建 Pod 结果未知而账本又写不进去，"
                 + "只能交给兜底回收按 pod_name 对账 id={} pod={}", sandbox.getId(),
                 sandbox.getAgentId(), sandbox.getPodName(), exWhile);

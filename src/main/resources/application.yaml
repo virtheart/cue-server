@@ -81,7 +81,9 @@ palink:
     namespace: ${SANDBOX_NAMESPACE:palink-sandbox}
     image: ${SANDBOX_IMAGE:palink-sandbox-dev:local}
     master-key: ${K8S_MASTER_KEY:}
-    # 下面两项只被 @Scheduled 的占位符读（不是 SandboxProperties 的字段，避免第二套真相）：
-    # poll-initial-delay-ms 首次延迟，poll-interval-ms 两轮之间的间隔
+    # 下面三项只被 @Scheduled 的占位符读（不是 SandboxProperties 的字段，避免第二套真相）：
+    # poll-initial-delay-ms 首次延迟，poll-interval-ms 两轮之间的间隔，
+    # reaper-interval-ms 兜底回收器首轮与两轮之间共用的那一个旋钮（Ruling 50）
     poll-initial-delay-ms: ${SANDBOX_POLL_INITIAL_DELAY_MS:5000}
     poll-interval-ms: ${SANDBOX_POLL_INTERVAL_MS:2000}
+    reaper-interval-ms: ${SANDBOX_REAPER_INTERVAL_MS:60000}

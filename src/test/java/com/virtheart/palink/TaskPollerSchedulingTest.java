@@ -87,14 +87,11 @@ class TaskPollerSchedulingTest {
     }
 
     /**
-     * 占位符带默认值（{@code :5000} / {@code :2000}），所以键名写错不会报错也不会被绑定测试发现
-     * ——{@code poll-*} 这两个键不是 {@code SandboxProperties} 的字段（避免第二套真相），
-     * 全仓库只有 {@code @Scheduled} 的占位符读它们。这一条把两边钉成同一个名字：
-     * 改 yaml 那两行或改注解那两个占位符，另一边就对不上。
-     *
-     * <p>回收器的 {@code reaper-interval-ms} 不在这一条里，因为 yaml 里<b>没有</b>那一行（默认值写在注解的
-     * 占位符里，{@code :60000}）：门控类停它靠的是 {@code @SpringBootTest(properties = …)}，
-     * 那条由下面的双向对账钉住。
+     * 占位符带默认值（{@code :5000} / {@code :2000} / {@code :60000}），所以键名写错不会报错也不会被绑定测试发现
+     * ——{@code poll-*} 与 {@code reaper-interval-ms} 这三个键都<b>不是</b> {@code SandboxProperties} 的字段
+     * （避免第二套真相，Ruling 50 为此删掉了 {@code reaperIntervalMs}），全仓库只有 {@code @Scheduled}
+     * 的占位符读它们。这一条把两边钉成同一个名字：
+     * 改 yaml 那三行或改注解那几个占位符，另一边就对不上。
      */
     @Test
     void 注解读的那两个键就是yaml里的两行() throws NoSuchMethodException {
@@ -109,18 +106,27 @@ class TaskPollerSchedulingTest {
     }
 
     /**
-     * 回收器首轮与间隔必须读<b>同一个键</b>：门控类那一条 {@link #DEFUSE_REAPER} 要同时停住"开始扫"和"接着扫"。
-     * 谁把首轮拆成第二个键，这条就红——那时那一条属性只放慢两轮之间的间隔，
-     * 上下文一起来仍然会真的扫一次库，而 {@code K8sClusterRegisterTest} 那种连真库的类会去删真实用户的 Pod。
+     * 回收器首轮与间隔必须读<b>同一个键</b>，而那个键必须是 <b>yaml 里真实存在的那一行</b>。
+     * 这两半合起来才是 Ruling 50 删掉 {@code SandboxProperties.reaperIntervalMs} 之后还剩的那一份真相：
+     * <ul>
+     *   <li>谁把首轮拆成第二个键，前半就红——那时门控类那一条 {@link #DEFUSE_REAPER} 只放慢了两轮之间的间隔，
+     *       上下文一起来仍然会真的扫一次库，而 {@code K8sClusterRegisterTest} 那种连真库的类
+     *       会去删<b>真实用户</b>的 Pod。</li>
+     *   <li>谁把注解或 yaml 里的键名改一个字母，后半就红——占位符读不到 yaml 那一行就静默退回注解里的
+     *       {@code :60000}，运维那把旋钮（{@code SANDBOX_REAPER_INTERVAL_MS}）当场失效，
+     *       而这种事在启动日志里一个字都看不见。删字段之前这一半没处可钉，因为字段本身就是第二套真相。</li>
+     * </ul>
      */
     @Test
-    void 回收器的首轮与间隔是同一个旋钮() throws NoSuchMethodException {
+    void 回收器的首轮与间隔读的是yaml里同一个键() throws NoSuchMethodException {
         Scheduled scheduled = reaperScheduled();
 
         assertThat(placeholderKeys(scheduled.initialDelayString()))
             .as("回收器的 initialDelayString 读的不是间隔那个键").containsExactly(REAPER_INTERVAL_KEY);
         assertThat(placeholderKeys(scheduled.fixedDelayString()))
             .as("回收器的 fixedDelayString 读的不是间隔那个键").containsExactly(REAPER_INTERVAL_KEY);
+        assertThat(propertiesFromYaml()).as("yaml 里没有回收器那一行：占位符会静默退回注解里的默认值")
+            .containsKeys(REAPER_INTERVAL_KEY);
     }
 
     @Test

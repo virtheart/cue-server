@@ -17,10 +17,14 @@ import java.util.function.Supplier;
 /**
  * 兜底回收：Agent 线程崩了不会走 finally，这一轮扫描是唯一防线（spec §3.3、§6）。
  *
- * <p>四类目标：过期（{@code expires_at} 已过）、卡住（RESERVED/STARTING 超过一次建立的最坏墙上时间）、
- * 丢失（账上 RUNNING 但集群里已经没了——节点驱逐、OOMKilled 都走这一类）、
+ * <p>四类目标：过期（{@code expires_at} 已过）、卡住（RESERVED/STARTING 超过<b>两份</b>建沙盒的最坏墙上
+ * 时间，见 {@link #sweep()}）、丢失（账上 RUNNING 但集群里已经没了——节点驱逐、OOMKilled 都走这一类）、
  * <b>正在停</b>（RELEASING：下一轮即收，不看 {@code expires_at}。建 Pod 结果未知那一档留下的行，
  * TTL 是 1800 秒，按 TTL 扫等于把这个 Agent 白卡半小时——Ruling 41）。
+ *
+ * <p><b>RELEASING 停留的上限是 {@code expires_at}（≤1800 秒），不是 {@code startingBudgetSeconds()}</b>
+ * （Ruling 47，见 {@link #settleReleasing}）。那条预算说的是<b>建</b>一个沙盒的最坏耗时，拿它当
+ * <b>停</b>的上限是类别错误：一次慢但正常的 {@code release()}（删除要等集群超时）会被判成"停不动了"。
  *
  * <p>收法一律是"先删 Pod，再标终态"，且<b>删不掉也标终态</b>：账上留一条永远非终态的行，
  * 等于把这个 Agent 的 1:1 额度永久占住，比留一个孤儿容器更严重
@@ -34,6 +38,13 @@ import java.util.function.Supplier;
  *   <li>{@link #settleReleasing} 里"删不掉而 Pod 还在 → 本轮不收"同样选的是<b>不多写一句假话</b>
  *       （代价：同上，一轮）。</li>
  * </ul>
+ *
+ * <p><b>回收器写进 {@code stop_reason} 的那句是刻意的覆盖，不是疏漏</b>（Ruling 49）：
+ * {@code cue_sandbox.sql} 的列注释约定"空串 = 正常停止"，而一条空着的 {@code stop_reason} 被回收器收走时
+ * 会被换成"兜底回收：…"/"超时未回收…"。这里<b>以覆盖为空串为正确行为</b>——一条非空的回收器叙述是
+ * "调用方的 {@code finally} 没跑成"的唯一证据（跑成了就轮不到回收器动这一行）。
+ * 因此"是否正常停止"的权威信号是<b>终态 {@code RELEASED}</b>（连带 {@code released_at} 已落），
+ * <b>不是</b> {@code stop_reason} 空不空。观测面与 Task 15 的文案都按状态判，不按那列判。
  *
  * <p>判"丢失"的三条判据（查不到 / uid 不同 / phase 是 Failed 或 Succeeded）在网关那一侧
  * （{@link Fabric8SandboxGateway#podGone}，Ruling 46）——被驱逐与 OOMKilled 的 Pod 对象<b>仍然存在</b>，
@@ -57,6 +68,22 @@ public class SandboxReaper {
 
     /** 追加下一句时用的分隔符（与网关失败消息里"；日志尾部="那一段同一口径）。 */
     private static final String SEPARATOR = "；";
+
+    /**
+     * 卡死阈值里那份<b>乘法因子</b>（Ruling 48）。两项分开算，各自的活儿不同：
+     * <ul>
+     *   <li><b>预算</b>（{@code SandboxLifecycle.startingBudgetSeconds}）= 一次建立里
+     *       {@code waitReady} 的最坏墙上时间：就绪超时（默认 120 秒）+ ready 之后的收敛窗口与一轮在途请求
+     *       （默认 15 + 5 秒）= 140 秒；</li>
+     *   <li><b>这份因子</b>盖的是 {@code createPod} <b>自己</b>的墙上时间——镜像排队、API Server 往返、
+     *       客户端建连接，这些都不在预算里，而扫描比的却是 {@code create_time}（{@code reserve()}
+     *       插行那一刻就开始计时）。只给 1 × 预算时，一次慢而合法的建立会在另一条线程还在等 /healthz
+     *       的时候被删掉 Pod、收成 FAILED。</li>
+     * </ul>
+     * 取 2 而不是换成一个写死的分钟数：默认阈值 ≈280 秒，既不误杀慢建立（真卡死的行最多也比 140 秒
+     * 多等 140 秒才被收），又比计划正文那个 10 分钟早 8 分 20 秒还额度。
+     */
+    private static final int STUCK_BUDGET_MULTIPLIER = 2;
 
     private final SandboxMapper sandboxMapper;
 
@@ -90,24 +117,38 @@ public class SandboxReaper {
      *
      * <p>间隔见 {@code palink.sandbox.reaper-interval-ms}（首轮与两轮之间共用这一个旋钮，
      * 与 Task 9 停轮询用的是同一种停法：门控测试上下文把它推到一小时）。
+     * 阈值本身不加配置项，只在 {@link #stuckThresholdSeconds()} 一处算。
      */
     @Scheduled(fixedDelayString = "${palink.sandbox.reaper-interval-ms:60000}",
         initialDelayString = "${palink.sandbox.reaper-interval-ms:60000}")
     public void sweep() {
-        // 判"卡住"的耐心 = 一次建立在最坏情况下的墙上时间（就绪超时 + ready 之后的收敛窗口与一次在途
-        // 请求），来自 Task 13 的 startingBudgetSeconds()。数值不在本类里抄一份，理由同复核 M5。
-        long stuckBudget = SandboxLifecycle.startingBudgetSeconds(properties);
+        long stuckThresholdSeconds = stuckThresholdSeconds();
         forEachRow(rows("正在停", sandboxMapper::selectReleasing), this::settleReleasing);
         forEachRow(rows("过期", sandboxMapper::selectExpired),
             sandbox -> settle(sandbox, SandboxStates.LOST, "超时未回收（expires_at 已过）"));
-        forEachRow(rows("卡住", () -> sandboxMapper.selectStuck(stuckBudget)), sandbox -> settle(sandbox,
-            SandboxStates.FAILED, sandbox.getState() + " 卡死超过 " + stuckBudget + " 秒，Pod 没能起来"));
+        forEachRow(rows("卡住", () -> sandboxMapper.selectStuck(stuckThresholdSeconds)), sandbox -> settle(sandbox,
+            SandboxStates.FAILED, sandbox.getState() + " 卡死超过 " + stuckThresholdSeconds + " 秒，Pod 没能起来"));
         forEachRow(rows("对账", sandboxMapper::selectActiveRunning), sandbox -> {
             if (isGone(sandbox)) {
                 settle(sandbox, SandboxStates.LOST, "账上 RUNNING 但 Pod 已不在集群里（驱逐/OOMKilled/被删），pod_uid="
                     + sandbox.getPodUid());
             }
         });
+    }
+
+    /**
+     * 判"卡住"的阈值：<b>{@code STUCK_BUDGET_MULTIPLIER} × 一次建立的最坏墙上时间</b>，秒。
+     *
+     * <p>只在这一处算（Ruling 48），SQL 那边只是把结果当作参数收下去（{@code INTERVAL ? SECOND}）：
+     * 两项的来路不同（预算来自 Task 13，因子是"createPod 自己的墙上时间"这一条事实），
+     * 分散两处迟早会对不上。
+     *
+     * @return 默认配置下是 2 × 140 = 280 秒
+     */
+    private long stuckThresholdSeconds() {
+        // 数值不在本类里抄一份，理由同复核 M5：网关调大收敛窗口而这里没跟着动时，
+        // 回收器会在还在等 /healthz 的那一轮把行收掉
+        return STUCK_BUDGET_MULTIPLIER * SandboxLifecycle.startingBudgetSeconds(properties);
     }
 
     /**
@@ -159,9 +200,18 @@ public class SandboxReaper {
      *
      * <p>删除是否成功决定终态：删成功、或删失败但对账确认 Pod 已经没了 → RELEASED；
      * 删失败且 Pod 仍在（多半是集群连不上）→ 本轮不收，下一轮再来。不收的时候什么都不写，
-     * 这条行的 TTL 还在，最坏由 {@link SandboxMapper#selectExpired()} 那一轮收成 LOST——
-     * 那就是 RELEASING 停留的上限（Task 13 交给本任务的第②件）。集群行被整个删掉时也是同一档：
-     * 对账问不出答复，于是等到 TTL，由过期那一轮带着"集群读不到"收口。
+     * 这条行的 TTL 还在，最坏由 {@link SandboxMapper#selectExpired()} 那一轮收成 LOST。
+     *
+     * <p><b>RELEASING 能停留多久：上限就是 {@code expires_at}（档位的 1800 秒），刻意不是
+     * {@code startingBudgetSeconds()}</b>（Ruling 47；Task 13 交给本任务的第②件据此作废）。
+     * 那个 140 秒说的是<b>建</b>一个沙盒的最坏墙上时间，把它拿来当<b>停</b>的上限是类别错误：
+     * {@code deletePod} 要等集群自己的超时，一次慢而正常的 {@code release()} 完全可能越过它，
+     * 到点直接 {@code markTerminal(LOST)} 就会把一个"正在好好收尾"的沙盒判成丢失——
+     * 而 LOST 之后没有任何东西能把那个容器再对上号。代价说清：整个集群连不通时，这一行会占着
+     * 那个 Agent 的 1:1 额度直到 TTL 为止。这是"宁可占着额度，也不把好好跑着的沙盒判死"这一条
+     * 既定取向（本类注释里那三处选边）的必然结果；真要压短它需要一个"进入 RELEASING 的时刻"列，
+     * 那是 schema 决定，不在本层顺手改。集群行被整个删掉时也是同一档：对账问不出答复，
+     * 于是等到 TTL，由过期那一轮带着"集群读不到"收口。
      *
      * @param sandbox RELEASING 行
      */
@@ -290,6 +340,9 @@ public class SandboxReaper {
      *
      * <p>两侧的取舍：原话最多 503 字符（Task 13 的留尾写法），列宽 512，所以"原话不动、最多不追加自己那句"
      * 永远写得进去。回收器那句在 {@code markTerminal} 成功那条 INFO 里也有一份，不算丢。
+     *
+     * <p>原话是<b>空串</b>时（正常停止留下的那一句，{@code cue_sandbox.sql} 的约定）这里会直接换成回收器
+     * 自己那句——这是有意的，理由与"正常停止的权威信号是终态 RELEASED"都在类注释里（Ruling 49）。
      *
      * @param sandbox  行（读它现有的 stop_reason）
      * @param addition 回收器这一轮的结论

@@ -103,20 +103,27 @@ public interface SandboxMapper extends MPJBaseMapper<Sandbox> {
     java.util.List<Sandbox> selectExpired();
 
     /**
-     * 占位/建 Pod 卡住超过耐心的行：真相是"起了个 RESERVED 而 Pod 永远没成功"。
+     * 占位/建 Pod 卡住超过阈值的行：真相是"起了个 RESERVED 而 Pod 永远没成功"。
      *
-     * <p>耐心（{@code budgetSeconds}）由调用方（{@code SandboxReaper}）从
-     * {@code SandboxLifecycle.startingBudgetSeconds(properties)} 取——那是"一次建立在最坏情况下的
-     * 墙上时间"（就绪超时 + ready 之后的收敛窗口与一次在途请求），<b>不是</b>随手写的分钟数：
-     * 抄一个常量，网关调大收敛窗口而这里没跟着动时，回收器会在还在等 /healthz 的那一轮把行收掉，
-     * 而 TTL 那类断言对两种数值都绿（同复核 M5 的口径）。间隔本身不加配置项。
+     * <p>阈值（{@code stuckThresholdSeconds}）由调用方（{@code SandboxReaper.stuckThresholdSeconds()}）
+     * 在<b>唯一一处</b>算出来，是 <b>2 × 一次建立的最坏墙上时间</b>（默认 2 × 140 = 280 秒），两个项各有活儿：
+     * <ul>
+     *   <li><b>预算</b>（{@code SandboxLifecycle.startingBudgetSeconds}）= {@code waitReady} 的最坏墙上时间：
+     *       就绪超时 + ready 之后的收敛窗口与一轮在途请求；</li>
+     *   <li><b>那份 ×2</b> 盖的是 {@code createPod} <b>自己</b>的墙上时间（镜像排队、API Server 往返）——
+     *       预算<b>不含</b>它，而这条 SQL 比的是 {@code create_time}，计时从 {@code reserve()} 插行那一刻就开始了。
+     *       少给一份就会杀掉一次慢而合法的建立：另一条线程还在等 /healthz，Pod 已被删、行已收成 FAILED
+     *       （Ruling 48）。</li>
+     * </ul>
+     * 抄一个常量（计划正文那个 10 分钟）也不对：网关调大收敛窗口而这里没跟着动时，回收器会在还在等
+     * /healthz 的那一轮把行收掉，而 TTL 那条断言对两种数值都绿（同复核 M5 的口径）。间隔本身不加配置项。
      *
-     * @param budgetSeconds 一次建立允许的最坏墙上秒数
+     * @param stuckThresholdSeconds 允许的最坏建沙盒墙上秒数，已经是两份预算
      * @return 行列表
      */
     @Select("SELECT * FROM cue_sandbox WHERE active_flag = 1 AND state IN ('RESERVED','STARTING') "
-        + "AND create_time < NOW(3) - INTERVAL #{budgetSeconds} SECOND")
-    java.util.List<Sandbox> selectStuck(@Param("budgetSeconds") long budgetSeconds);
+        + "AND create_time < NOW(3) - INTERVAL #{stuckThresholdSeconds} SECOND")
+    java.util.List<Sandbox> selectStuck(@Param("stuckThresholdSeconds") long stuckThresholdSeconds);
 
     /**
      * 状态 RUNNING 的行，供对账（集群里还在不在）。

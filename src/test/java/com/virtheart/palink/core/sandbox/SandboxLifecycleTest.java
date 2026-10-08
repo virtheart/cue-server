@@ -867,6 +867,57 @@ class SandboxLifecycleTest {
         assertNoNonTerminalRowBehind(mapper, true);
     }
 
+    /**
+     * Ruling 51（同一个洞的第二处）：{@link #结果未知收尾时删除再炸出Error也不许顶掉原始Error} 补的是
+     * {@code settleReleasing} 里那次删除，而 <b>{@code settleFailed} 里删半成品那一步</b>只接
+     * {@code RuntimeException}。这一档的原始异常是 {@code waitReady} 那一条（Pod 确实存在、按 §6 打 FAILED），
+     * 删除侧的 {@code ExceptionInInitializerError} 一旦逃出去，运维拿到的栈就指向删除，
+     * 而真正坏掉的是等就绪那一段；口径同 Ruling 34/45②：收尾路径上没有任何一次调用被允许
+     * 换掉调用方要抛的那个异常。
+     */
+    @Test
+    void FAILED收尾时删半成品炸出Error也不许顶掉原始失败() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        gateway.failReady = new SandboxUnavailableException(SandboxFailureException.Reason.HEALTHZ_NOT_READY,
+            "Pod ready 但 /healthz 不达标；日志尾部=ModuleNotFoundError");
+        gateway.failDeleteError = new ExceptionInInitializerError("第二个 Error：删半成品时类初始化又失败");
+
+        Throwable thrown = catchThrowable(() -> lifecycle.acquire(3L, 1L, 7L));
+
+        assertThat(thrown).as("原始失败必须原样出去，不是删除侧那个 Error")
+            .isInstanceOf(SandboxUnavailableException.class)
+            .hasMessageContaining("healthz");
+        // 删除炸了不等于没收口：行照打 FAILED，额度照还
+        verify(mapper).markTerminal(any(), eq(SandboxStates.FAILED), contains("ModuleNotFoundError"));
+        assertNoNonTerminalRowBehind(mapper);
+    }
+
+    /**
+     * Ruling 51（同一个洞的第三处）：{@code settleReleasing} 里"RELEASING 那一跳"自己那条
+     * {@code transition} 的 guard 也只接 {@code RuntimeException}。
+     * {@link #结果未知收尾时transition抛出也只归沙箱级()} 演的是数据库异常那一档（Ruling 45③），
+     * 而 MyBatis 的语句完全可能在<b>类加载</b>上炸（驱动/插件缺类），那一档是 {@code Error}：
+     * 让它逃出去就顶掉了 {@code start()} 承诺原样抛出的原始失败，还顺手把对外契约换成一个没人接的类型。
+     */
+    @Test
+    void RELEASING那一跳炸出Error时也不许顶掉原始失败() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        gateway.failCreate = new IllegalStateException("Socket timeout while creating the pod");
+        when(mapper.transition(any(), eq(SandboxStates.STARTING), eq(SandboxStates.RELEASING), anyString()))
+            .thenThrow(new ExceptionInInitializerError("第二个 Error：那一跳自己炸"));
+
+        Throwable thrown = catchThrowable(() -> lifecycle.acquire(3L, 1L, 7L));
+
+        assertThat(thrown).as("调用方拿到的还是沙箱级那一句，里面带着原始失败")
+            .isInstanceOf(SandboxUnavailableException.class)
+            .hasMessageContaining("Socket timeout");
+        // guard 接住 Error 不等于什么都不做：按 pod_name 的尽力删除照做，行留给回收器
+        assertThat(gateway.deleted).singleElement()
+            .satisfies(handle -> assertThat(handle.podName()).isEqualTo(harness.insertedPodNames.get(0)));
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text)
+            .contains("没能转成 RELEASING").contains("兜底回收"));
+    }
+
     @Test
     void currentFor只查不建() {
         Sandbox running = existing(SandboxStates.RUNNING);
@@ -925,6 +976,35 @@ class SandboxLifecycleTest {
 
         // 它跑在调用方的 finally 里：这里抛出去就会把真正的原因顶掉
         verify(mapper).markTerminal(5L, SandboxStates.RELEASED, "任务结束");
+    }
+
+    /**
+     * Ruling 51（同一个洞的第一处）：{@code release()} 里那次删除只接 {@code RuntimeException}，
+     * 而 Ruling 40 给这个方法定的契约是"<b>四条写一个都不许外抛</b>"——只接 {@code RuntimeException}
+     * 时那条契约缺了 {@code Error} 那一半。这里把调用方真实的使用形状演出来：{@code release()} 跑在
+     * 调用方的 {@code finally} 里，删除自己抛出 {@code NoClassDefFoundError}（缺类、
+     * {@code ExceptionInInitializerError} 是本计划已经见过的真实形态）时，逃出去的仍然必须是
+     * 调用方<b>原来那一个</b>异常对象，而不是清理动作换上的那一个（口径同 Ruling 34/45②）。
+     */
+    @Test
+    void release里删Pod炸出Error时不许顶掉调用方finally里正要抛的那个异常() {
+        gateway.failDeleteError = new NoClassDefFoundError("第二个 Error：删除时 fabric8 的依赖不在类路径里");
+        Sandbox sandbox = existing(SandboxStates.RUNNING);
+        IllegalStateException original = new IllegalStateException("任务失败的真实原因");
+
+        Throwable thrown = catchThrowable(() -> {
+            try {
+                throw original;
+            }
+            finally {
+                lifecycle.release(sandbox, "任务结束");
+            }
+        });
+
+        assertThat(thrown).as("收尾路径上没有任何一次调用被允许换掉调用方要抛的那个异常").isSameAs(original);
+        // 删除炸了不等于不收口：终态那条写照做，额度还回去
+        verify(mapper).markTerminal(5L, SandboxStates.RELEASED, "任务结束");
+        assertThat(sandbox.getState()).isEqualTo(SandboxStates.RELEASED);
     }
 
     /**

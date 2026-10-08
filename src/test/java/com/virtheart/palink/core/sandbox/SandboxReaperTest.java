@@ -31,7 +31,8 @@ import static org.mockito.Mockito.when;
 
 /**
  * 回收器是唯一防线：Agent 线程崩了不会走 finally（spec §3.3）。它收四类：
- * 过期（expires_at 已过）、卡住（RESERVED/STARTING 超过建 Pod 的耐心）、丢失（账上活着而集群里没了）、
+ * 过期（expires_at 已过）、卡住（RESERVED/STARTING 超过<b>两份</b>建沙盒的耐心，Ruling 48）、
+ * 丢失（账上活着而集群里没了）、
  * <b>正在停</b>（RELEASING 行——下一轮就收，不看 {@code expires_at}，Ruling 41）。
  *
  * <p>要钉的是"标 LOST 之前先删 Pod"和"删不掉也要标 LOST"：
@@ -48,6 +49,16 @@ import static org.mockito.Mockito.when;
  * 其余网关方法一律桩成当场炸——取日志、建 Pod 都不是这一层的活儿（同 SandboxLifecycleTest 的 M11 口径）。
  */
 class SandboxReaperTest {
+
+    /**
+     * 默认配置下一次建立的最坏墙上时间：120 秒 {@code waitReady} + 15 秒 {@code /healthz} 收敛窗口
+     * + 5 秒那一轮在途请求（{@code SandboxLifecycle.startingBudgetSeconds}）。
+     * 写在这里是为了让"阈值是它的两倍"这一条有着力点，不在实现里抄数字。
+     */
+    private static final long DEFAULT_STARTING_BUDGET = 140L;
+
+    /** Ruling 48：卡死阈值 = 2 × 预算；多出来的那一份是 {@code createPod} 自己的墙上时间（预算不含）。 */
+    private static final long DEFAULT_STUCK_THRESHOLD = 2 * DEFAULT_STARTING_BUDGET;
 
     /** 失败路径本来就要打 warn/error；把这一层的日志收进内存而不是刷进裸跑输出（同 SandboxLifecycleTest）。 */
     private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
@@ -240,14 +251,21 @@ class SandboxReaperTest {
             .contains("pod_uid=uid-5");
     }
 
+    /**
+     * 卡住那一类收的是<b>超过两份建沙盒预算</b>的行（Ruling 48，默认 280 秒），不是 1 × 预算：
+     * 预算只覆盖 {@code waitReady}，而阈值比的是 {@code create_time}（占位那一刻起的墙上时间），
+     * {@code createPod} 自己的往返不在预算里。原因那句要把阈值秒数说清——运维按它判"回收器多久会出手"。
+     */
     @Test
-    void 卡在STARTING超过建Pod耐心的标FAILED() {
+    void 卡在STARTING超过两份预算的标FAILED() {
         when(mapper.selectStuck(anyLong())).thenReturn(List.of(row(SandboxStates.STARTING,
-            LocalDateTime.now().plusMinutes(20), 600)));   // 建 Pod 已 10 分钟
+            LocalDateTime.now().plusMinutes(20), DEFAULT_STUCK_THRESHOLD + 1)));   // 281 秒
 
         reaper.sweep();
 
-        verify(mapper).markTerminal(eq(5L), eq(SandboxStates.FAILED), contains("STARTING 卡死"));
+        ArgumentCaptor<String> reason = ArgumentCaptor.forClass(String.class);
+        verify(mapper).markTerminal(eq(5L), eq(SandboxStates.FAILED), reason.capture());
+        assertThat(reason.getValue()).contains("STARTING 卡死").contains("280 秒");
     }
 
     @Test
@@ -434,28 +452,66 @@ class SandboxReaperTest {
     }
 
     /**
-     * 判"卡住"的那条耐心是 Task 13 的 {@code startingBudgetSeconds}（就绪超时 + ready 之后的收敛窗口），
-     * <b>不是</b>计划正文里那个字面量 10 分钟：抄成常量的话，网关把收敛窗口调大而这里没跟着动，
-     * 回收器就会在还在等 /healthz 的那一轮把行收掉（同复核 M5 的口径，测试对 1800 那种 TTL 两种值都绿）。
+     * 判"卡住"的阈值是 <b>2 × Task 13 的 {@code startingBudgetSeconds}</b>（默认 280 秒），
+     * 两个项各自都要在断言里说清（Ruling 48）：
+     * <ul>
+     *   <li>1 × 预算（140 秒）= {@code waitReady} 的最坏墙上时间（就绪超时 120 + 收敛窗口 15 + 一轮在途 5），
+     *       由 {@link SandboxLifecycle#startingBudgetSeconds} 给出，本类不抄数字（同复核 M5）；</li>
+     *   <li>那份 <b>×2</b> 因子盖的是 {@code createPod} <b>自己</b>的墙上时间——预算不含它，而 SQL 比的是
+     *       {@code create_time}，计时从 {@code reserve()} 插行那一刻就开始了。只给 1 × 预算时，
+     *       一次慢而合法的建立（集群排队慢、API Server 往返慢）会在另一条线程还在等 /healthz 的时候
+     *       被删掉 Pod、收成 FAILED。</li>
+     * </ul>
+     * 计划正文那个字面量 10 分钟也不是答案：它对真卡死的行太宽，而写死之后网关调窗口这里不会跟着动。
      */
     @Test
-    void 卡住的耐心是从建Pod预算来的而不是写死的十分钟() {
-        long budget = SandboxLifecycle.startingBudgetSeconds(properties);
-
+    void 卡死的阈值是两份建Pod预算而不是一倍也不是十分钟() {
         reaper.sweep();
 
-        assertThat(budget).as("默认配置下是 120 + 15 + 5 秒").isEqualTo(140L);
-        verify(mapper).selectStuck(budget);
+        assertThat(SandboxLifecycle.startingBudgetSeconds(new SandboxProperties()))
+            .as("预算本身 = 120 + 15 + 5，不含 createPod 的往返").isEqualTo(DEFAULT_STARTING_BUDGET);
+        verify(mapper).selectStuck(DEFAULT_STUCK_THRESHOLD);
+        assertThat(DEFAULT_STUCK_THRESHOLD).as("阈值必须是两份预算，少一份就会误杀慢而合法的建立").isEqualTo(280L);
     }
 
-    /** 改配置就等于改耐心：这条钉住"数值来自 SandboxProperties"，而不是某个类里的一次加法。 */
+    /**
+     * 阈值的<b>两侧</b>都要红得起来：一行还在合法建立窗口内（预算 + 1 秒 = 141 秒）<b>不许</b>被收，
+     * 一行过了两份预算（281 秒）<b>必须</b>被收。
+     *
+     * <p>桩按 SQL 的谓词写（{@code create_time < NOW(3) - INTERVAL ? SECOND}）：把两行按<b>实现传进来的
+     * 那个秒数</b>过滤，于是"收不收"由实现算出的阈值决定，而不是由测试里写死的名单决定。
+     * 把 ×2 因子删掉（阈值退回 140），第一行就会进名单，这条当场红。
+     */
     @Test
-    void 耐心跟着就绪超时一起动() {
-        properties.setPodReadyTimeoutSeconds(300L);
+    void 合法窗口内的慢建立不收而过了两份预算的才收() {
+        Sandbox slowButLegal = row(SandboxStates.STARTING,
+            LocalDateTime.now().plusMinutes(30), DEFAULT_STARTING_BUDGET + 1);      // 141 秒：还在建
+        Sandbox reallyStuck = row(SandboxStates.STARTING,
+            LocalDateTime.now().plusMinutes(30), DEFAULT_STUCK_THRESHOLD + 1);      // 281 秒：建不动了
+        reallyStuck.setId(6L);
+        when(mapper.selectStuck(anyLong())).thenAnswer(invocation -> {
+            long thresholdSeconds = invocation.getArgument(0, Long.class);
+            LocalDateTime cutOff = LocalDateTime.now().minusSeconds(thresholdSeconds);
+            return java.util.stream.Stream.of(slowButLegal, reallyStuck)
+                .filter(sandbox -> sandbox.getCreateTime().isBefore(cutOff))
+                .toList();
+        });
 
         reaper.sweep();
 
-        verify(mapper).selectStuck(320L);
+        verify(mapper, never()).markTerminal(eq(5L), anyString(), anyString());
+        verify(mapper).markTerminal(eq(6L), eq(SandboxStates.FAILED), contains("STARTING 卡死"));
+        assertThat(gateway.calls).as("没收的行一次 Pod 都不许删").containsExactly("delete:sbx-a3-s5");
+    }
+
+    /** 改配置就等于改阈值：这条钉住"数值来自 SandboxProperties"，而不是某个类里的一次加法。 */
+    @Test
+    void 阈值跟着就绪超时一起动() {
+        properties.setPodReadyTimeoutSeconds(300L);   // 预算 320，阈值 640
+
+        reaper.sweep();
+
+        verify(mapper).selectStuck(640L);
     }
 
     /**
