@@ -1,7 +1,12 @@
 package com.virtheart.palink;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
+
+import java.util.TimeZone;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 // 缺主密钥必须拒绝启动是刻意的 fail-fast；本条测试只验"上下文能装起来"，故自带一把合成密钥（base64 解出 32 字节零），不依赖任何人的 .env
 // 顺带把领取轮询的首轮推到一天：@SpringBootTest 的上下文里调度线程是真的在跑的（实测 scheduling-1 会去起连接池），
@@ -17,8 +22,21 @@ import org.springframework.boot.test.context.SpringBootTest;
 })
 class PalinkApplicationTests {
 
+    @Value("${palink.time-zone}")
+    private String configuredZone;
+
     @Test
     void contextLoads() {
+    }
+
+    /**
+     * 时区 Initializer 注册在 {@code META-INF/spring.factories} 上，{@code main()} 与
+     * {@code @SpringBootTest} 吃同一份——这条断言就是"@SpringBootTest 那一半也吃到了"的证据。
+     * 断言对象是配置值而不是字面量 {@code Asia/Shanghai}：改了配置还断言旧区，才是要防的漂移。
+     */
+    @Test
+    void JVM默认时区跟配置走() {
+        assertThat(TimeZone.getDefault().getID()).isEqualTo(configuredZone);
     }
 
 }

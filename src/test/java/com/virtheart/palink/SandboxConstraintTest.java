@@ -17,9 +17,15 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.DuplicateKeyException;
 
+import javax.sql.DataSource;
 import java.lang.reflect.Method;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.TimeZone;
 import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,11 +53,10 @@ import static org.mockito.Mockito.when;
  * 任何以后要解开的凭据，所以这把钥匙在这里是无害的。正式库上绝不这么跑
  * （同 {@link K8sClusterRegisterTest} 的告诫：命令行的钥匙压过 .env，会把真实行加密成再也解不开的密文）。
  *
- * <p><b>临时库还必须与应用的时区一致</b>：容器化的 MySQL 默认 UTC，而这套断言比的是 {@code NOW(3)}
- * 与 Java 侧写进去的 {@code LocalDateTime}——过期那一组的 {@code expires_at}、以及 {@code create_time}
- * 阈值那一组（200 秒/5 分钟那两条），差 8 小时就全反。跑一次性容器时带 {@code -e TZ=Asia/Shanghai}，
- * 或先 {@code SELECT NOW()} 确认它答的就是宿主机时间
- * （生产 JDBC URL 本来就带 {@code serverTimezone=Asia/Shanghai}，无新增风险）。
+ * <p><b>临时库的时区不再需要额外照顾</b>：连接池每条连接都会执行
+ * {@code SET time_zone = '${palink.time-zone}'}（{@code spring.datasource.hikari.connection-init-sql}），
+ * 所以容器化的 MySQL 默认跑 UTC 也没关系——两个来源（SQL 的 {@code NOW(3)} 与 Java 的
+ * {@code LocalDateTime}）现在同口径，这一条由本类的 {@code 会话时区与Java默认时区一致…} 断言钉住。
  *
  * <p>每条测试自己清自己的行（agent_id 用 -D 传进来的专用值），并且<b>不靠事务回滚</b>——
  * 唯一键的行为要看真实数据，回滚会让第二次插入根本看不见第一次。
@@ -87,6 +92,9 @@ class SandboxConstraintTest {
 
     @Autowired
     private SandboxProperties properties;
+
+    @Autowired
+    private DataSource dataSource;
 
     private static long agentId() {
         return Long.parseLong(System.getProperty("palink.test.agent-id", "9001"));
@@ -462,6 +470,31 @@ class SandboxConstraintTest {
             .containsExactlyInAnyOrder(liveExpired.getId(), liveRunning.getId());
         assertThat(sandboxMapper.selectStuck(280)).extracting(Sandbox::getId)
             .as("卡死扫描：同上").containsExactly(liveStuck.getId());
+    }
+
+    /**
+     * 两个来源同口径：会话时区 == JVM 默认时区，且 SQL 的 {@code NOW(3)} 与 Java 的 {@code now()}
+     * 只差秒级。统一之前这里差 8 小时（{@code NOW(3)} 是容器 UTC，Java 是 +08），
+     * 沙盒 TTL 因此实际是"配置值 + 8 小时"——这条断言就是那个 bug 的哨兵。
+     *
+     * <p>用生产那套 DataSource 拿连接：{@code connection-init-sql} 是连接池行为，另起一个 JDBC 面就验不到它。
+     */
+    @Test
+    void 会话时区与Java默认时区一致且NOW与Java墙上时间对齐() throws Exception {
+        try (Connection connection = dataSource.getConnection();
+             Statement statement = connection.createStatement();
+             ResultSet rs = statement.executeQuery("SELECT @@session.time_zone AS tz, NOW(3) AS db_now")) {
+            assertThat(rs.next()).isTrue();
+
+            assertThat(rs.getString("tz"))
+                .as("连接池的 connection-init-sql 必须把会话时区设成配置那个区")
+                .isEqualTo(TimeZone.getDefault().getID());
+
+            LocalDateTime dbNow = rs.getObject("db_now", LocalDateTime.class);
+            assertThat(Duration.between(dbNow, LocalDateTime.now()).abs())
+                .as("SQL 的 NOW(3) 与 Java 的 now() 必须是同一个墙上时间口径")
+                .isLessThan(Duration.ofSeconds(2));
+        }
     }
 
     /**

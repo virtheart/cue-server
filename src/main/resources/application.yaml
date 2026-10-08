@@ -6,10 +6,14 @@ spring:
     name: palink-server
   config:
     import: file:.env[.properties]
+  jackson:
+    time-zone: ${palink.time-zone}
   datasource:
-    url: "jdbc:mysql://127.0.0.1:3306/${MYSQL_DATABASE}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true"
+    url: "jdbc:mysql://127.0.0.1:3306/${MYSQL_DATABASE}?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true"
     username: ${MYSQL_USER}
     password: ${MYSQL_PASSWORD}
+    hikari:
+      connection-init-sql: "SET time_zone = '${palink.time-zone}'"
   mongodb:
     uri: "mongodb://${MONGO_USERNAME}:${MONGO_PASSWORD}@127.0.0.1:27017/${MONGO_DATABASE}?authSource=admin"
   data:
@@ -77,10 +81,11 @@ mybatis-plus:
 
 ############## 沙盒与 K8s（docs/superpowers/specs/2026-10-07-agent-sandbox-design.md） ##############
 palink:
+  time-zone: ${PALINK_TIME_ZONE:Asia/Shanghai}
   sandbox:
     namespace: ${SANDBOX_NAMESPACE:palink-sandbox}
     image: ${SANDBOX_IMAGE:palink-sandbox-dev:local}
-    master-key: ${K8S_MASTER_KEY:}
+    master-key: ${K8S_MASTER_KEY:M4x0IJPsRGZZmagO5ntO88XLcc3yqMuiHkhbR1PXql8=}
     # 下面三项只被 @Scheduled 的占位符读（不是 SandboxProperties 的字段，避免第二套真相）：
     # poll-initial-delay-ms 首次延迟，poll-interval-ms 两轮之间的间隔，
     # reaper-interval-ms 兜底回收器首轮与两轮之间共用的那一个旋钮（Ruling 50）
