@@ -236,22 +236,57 @@ class SandboxToolsTest {
     }
 
     @Test
+    void 一轮里多次工具调用只取一次沙盒() {
+        SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
+        when(lifecycle.acquire(anyLong(), anyLong(), anyLong())).thenReturn(running());
+        when(lifecycle.exec(any(Sandbox.class), anyString(), any())).thenReturn(new ExecResult(0, "42", "", false));
+        when(lifecycle.readFile(any(Sandbox.class), eq("src/main.py"))).thenReturn(new FileContent("print(42)\n", false));
+        Toolkit toolkit = toolkit(lifecycle, ALL);
+
+        assertThat(payload(call(toolkit, "sandbox_exec", Map.of("command", "ls"))).getBool("ok")).isTrue();
+        assertThat(payload(call(toolkit, "sandbox_read_file", Map.of("path", "src/main.py"))).getBool("ok")).isTrue();
+
+        // 首次调用才 acquire、整轮复用同一行（Ruling 61）：逐调用 acquire 的写法在这一条上会红成 2 次
+        verify(lifecycle, times(1)).acquire(anyLong(), anyLong(), anyLong());
+    }
+
+    @Test
     void 执行途中沙箱级失败只上报不重建() {
         SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
         when(lifecycle.acquire(anyLong(), anyLong(), anyLong())).thenReturn(running());
         when(lifecycle.exec(any(Sandbox.class), anyString(), any()))
             .thenThrow(new SandboxUnavailableException(SandboxFailureException.Reason.HTTP_ERROR, "/exec", 502,
                 "沙箱执行面返回 502：集群 orbstack 的 Pod sbx-a3-s9 不可用"));
+        Toolkit toolkit = toolkit(lifecycle, ALL);
 
-        JSONObject json = payload(call(toolkit(lifecycle, ALL), "sandbox_exec", Map.of("command", "ls")));
+        JSONObject json = payload(call(toolkit, "sandbox_exec", Map.of("command", "ls")));
 
         assertThat(json.getBool("ok")).isFalse();
         assertThat(json.getStr("reason")).isEqualTo("SANDBOX_UNAVAILABLE");
         assertThat(json.getStr("detail")).contains("502");
-        // "这个 Pod 真没了"是回收器对账的活儿（一个 404 可能只是 RBAC 没给 pods/proxy）：
+
+        // 同一轮里的第二次调用仍拿这一行去执行（缓存的行被收走也只如实报失败，不重新 acquire）：
+        // "这个 Pod 真没了"是回收器对账的活儿（一个 404 可能只是 RBAC 没给 pods/proxy），
         // 工具层只上报、绝不在失败后自己再 acquire 一次（那等于把一次 5xx 读成重建指令）
+        JSONObject again = payload(call(toolkit, "sandbox_exec", Map.of("command", "ls")));
+        assertThat(again.getStr("reason")).isEqualTo("SANDBOX_UNAVAILABLE");
         verify(lifecycle, times(1)).acquire(anyLong(), anyLong(), anyLong());
         verify(lifecycle, never()).release(any(), anyString());
+    }
+
+    @Test
+    void 运行时异常也收口成TOOL_ERROR而不是丢给模型() {
+        SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
+        when(lifecycle.acquire(anyLong(), anyLong(), anyLong())).thenReturn(running());
+        when(lifecycle.exec(any(Sandbox.class), anyString(), any()))
+            .thenThrow(new IllegalStateException("网关里的非沙箱失败"));
+
+        JSONObject json = payload(call(toolkit(lifecycle, ALL), "sandbox_exec", Map.of("command", "ls")));
+
+        // 不是两档沙箱失败的那一类运行时异常也要收口：模型拿到异常栈不会收敛
+        assertThat(json.getBool("ok")).isFalse();
+        assertThat(json.getStr("reason")).isEqualTo("TOOL_ERROR");
+        assertThat(json.getStr("detail")).contains("IllegalStateException");
     }
 
     @Test
@@ -269,6 +304,7 @@ class SandboxToolsTest {
 
         JSONObject cut = payload(call(toolkit(lifecycle, ALL), "sandbox_read_file", Map.of("path", "src/main.py")));
         assertThat(cut.getBool("truncated")).isTrue();
+        assertThat(cut.getStr("content")).isEqualTo("开头那一段");
         assertThat(cut.getStr("note")).contains("截断");
         // 不许报 size：容器侧那个 size 是"这次产出多少字节"而不是文件长度，报出来必然被读成文件大小
         // （Task 11 ⑤）；判断全文只能靠 truncated 这一位
@@ -279,20 +315,31 @@ class SandboxToolsTest {
     void 列目录给出条目并显式说明截断() {
         SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
         when(lifecycle.acquire(anyLong(), anyLong(), anyLong())).thenReturn(running());
-        when(lifecycle.listFiles(any(Sandbox.class), eq("."))).thenReturn(new FileListing(List.of(
-            new SandboxFileEntry("main.py", false, 10), new SandboxFileEntry("data", true, 0)), true));
+        when(lifecycle.listFiles(any(Sandbox.class), eq("."))).thenReturn(
+            new FileListing(List.of(new SandboxFileEntry("main.py", false, 10)), false),
+            new FileListing(List.of(
+                new SandboxFileEntry("main.py", false, 10), new SandboxFileEntry("data", true, 0)), true));
+        Toolkit toolkit = toolkit(lifecycle, ALL);
 
-        JSONObject json = payload(call(toolkit(lifecycle, ALL), "sandbox_list_files", Map.of()));
+        // 未截断的一侧与 readFile 对称：不许有 note 说"被截断了"
+        JSONObject whole = payload(call(toolkit, "sandbox_list_files", Map.of()));
+        assertThat(whole.getBool("ok")).isTrue();
+        assertThat(whole.getStr("path")).isEqualTo(".");
+        assertThat(whole.getJSONArray("entries")).hasSize(1);
+        assertThat(whole.getBool("truncated")).isFalse();
+        assertThat(whole.containsKey("note")).isFalse();
 
-        assertThat(json.getBool("ok")).isTrue();
-        assertThat(json.getStr("path")).isEqualTo(".");
-        assertThat(json.getJSONArray("entries")).hasSize(2);
-        assertThat(json.getJSONArray("entries").getJSONObject(0).getStr("name")).isEqualTo("main.py");
-        assertThat(json.getJSONArray("entries").getJSONObject(0).getBool("dir")).isFalse();
-        assertThat(json.getJSONArray("entries").getJSONObject(0).getLong("size")).isEqualTo(10L);
-        assertThat(json.getJSONArray("entries").getJSONObject(1).getBool("dir")).isTrue();
-        assertThat(json.getBool("truncated")).isTrue();
-        assertThat(json.getStr("note")).contains("截断");
+        JSONObject cut = payload(call(toolkit, "sandbox_list_files", Map.of()));
+
+        assertThat(cut.getBool("ok")).isTrue();
+        assertThat(cut.getStr("path")).isEqualTo(".");
+        assertThat(cut.getJSONArray("entries")).hasSize(2);
+        assertThat(cut.getJSONArray("entries").getJSONObject(0).getStr("name")).isEqualTo("main.py");
+        assertThat(cut.getJSONArray("entries").getJSONObject(0).getBool("dir")).isFalse();
+        assertThat(cut.getJSONArray("entries").getJSONObject(0).getLong("size")).isEqualTo(10L);
+        assertThat(cut.getJSONArray("entries").getJSONObject(1).getBool("dir")).isTrue();
+        assertThat(cut.getBool("truncated")).isTrue();
+        assertThat(cut.getStr("note")).contains("截断");
     }
 
     @Test

@@ -6,6 +6,8 @@ import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoCollection;
 import com.virtheart.palink.core.agent.SandboxToolFactory;
+import com.virtheart.palink.core.agent.TaskPoller;
+import com.virtheart.palink.core.agent.TaskQueue;
 import com.virtheart.palink.core.sandbox.ExecResult;
 import com.virtheart.palink.core.sandbox.SandboxLifecycle;
 import com.virtheart.palink.core.sandbox.SandboxStates;
@@ -44,18 +46,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
  * 任务边界那一轮的接线：历史拼装 → 带沙盒工具跑一圈 ReAct → 正文写回会话 → <b>finally 里停沙盒</b>。
  *
- * <p>这四条是 Task 15 的整段契约，逐条钉住：
+ * <p>这几条是 Task 15 的整段契约，逐条钉住：
  * <ol>
  *   <li>模型发起 tool_use 时，工具真的通过 {@code SandboxLifecycle} 执行（不只是"能看见 schema"）。</li>
  *   <li>系统提示词只从 ReActAgent 的 {@code sysPrompt} 给一份；历史里不许再塞一条 SYSTEM——
@@ -64,6 +68,8 @@ import static org.mockito.Mockito.when;
  *       {@code stop_reason} 的"空串=正常停止"约定是运维读法，"任务结束"这种散文会把它顶掉。
  *       正常停止的权威信号是终态 RELEASED，不是这一列的字面。</li>
  *   <li>这一轮压根没用沙盒（纯聊天）时，释放动作不许顺手建一个再停掉（{@code currentFor} 为空就跳过）。</li>
+ *   <li>整轮超时（{@code .block(REPLY_TIMEOUT_SECONDS)} 到点）之后同样是"finally 空串停 + 任务落 FAILED"
+ *       （Ruling 62 的回归：故意很慢的桩模型真把 120 秒耗掉，不是模拟一个超时异常）。</li>
  * </ol>
  *
  * <p>模型全部是脚本化的假实现（经 Mockito 的 ModelCatalog/ModelFactory 组装进 ModelRouter），
@@ -94,12 +100,18 @@ class AgentReplyServiceTest {
 
     private Logger coreLogger;
 
+    /** TaskPoller 失败路径必打一条 warn（带栈）：超时回归测试会真的经过它，同样收进内存。 */
+    private Logger pollerLogger;
+
     @BeforeEach
     void setUp() {
         logs.start();
         coreLogger = (Logger) LoggerFactory.getLogger("io.agentscope.core");
         coreLogger.addAppender(logs);
         coreLogger.setAdditive(false);
+        pollerLogger = (Logger) LoggerFactory.getLogger(TaskPoller.class);
+        pollerLogger.addAppender(logs);
+        pollerLogger.setAdditive(false);
 
         messageWriter = mock(MessageWriter.class);
         agentMapper = mock(AgentMapper.class);
@@ -121,6 +133,8 @@ class AgentReplyServiceTest {
     void tearDown() {
         coreLogger.detachAppender(logs);
         coreLogger.setAdditive(true);
+        pollerLogger.detachAppender(logs);
+        pollerLogger.setAdditive(true);
         logs.stop();
     }
 
@@ -217,6 +231,36 @@ class AgentReplyServiceTest {
         }
     }
 
+    /**
+     * 慢过整轮预算的桩模型：第一轮照常发起一次工具调用（沙盒真的被取到、被用过，finally 才有行可停），
+     * 第二轮的响应永远产不出来——{@code .block(REPLY_TIMEOUT_SECONDS)} 到点抛
+     * {@code IllegalStateException("Timeout on blocking read …")}。
+     *
+     * <p>用 {@code Flux.never()} 而不是让 {@code stream()} 自己睡：Reactor 的 {@code block(timeout)}
+     * 是先订阅、订阅返回之后才开始计时，睡在订阅线程上只会把到点时刻一路推后——那验的就不是"超时"这一条路。
+     */
+    private static final class HangingModel implements Model {
+
+        private final AtomicInteger calls = new AtomicInteger();
+
+        @Override
+        public Flux<ChatResponse> stream(List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            if (calls.incrementAndGet() == 1) {
+                Map<String, Object> args = Map.of("command", "python3 -c 'print(6*7)'");
+                ContentBlock toolUse = ToolUseBlock.builder().id("call-1").name("sandbox_exec")
+                    .input(args).content(cn.hutool.json.JSONUtil.toJsonStr(args)).build();
+                return Flux.just(ChatResponse.builder().id("r1")
+                    .content(List.of(toolUse)).finishReason("tool_calls").build());
+            }
+            return Flux.never();
+        }
+
+        @Override
+        public String getModelName() {
+            return "hanging";
+        }
+    }
+
     @Test
     void 一轮任务里工具真被执行且正文写回会话() {
         stubHistory();
@@ -276,5 +320,38 @@ class AgentReplyServiceTest {
         // 释放动作先 currentFor 再 release：这一轮没碰沙盒，就不许顺手建一个再停掉
         verify(lifecycle, never()).acquire(anyLong(), anyLong(), anyLong());
         verify(lifecycle, never()).release(any(), any());
+    }
+
+    /**
+     * 整轮超时之后的状态（Ruling 62 的回归）：慢模型把一圈 ReAct 拖过 120 秒，
+     * {@code .block(REPLY_TIMEOUT_SECONDS)} 在 worker 线程抛 {@code IllegalStateException}
+     * （Reactor 的"Timeout on blocking read"），任务照落 FAILED，沙盒照样在 {@code finally}
+     * 里以空串停（M10）。
+     *
+     * <p>这一条真跑满 120 秒：预算本身（要不要按 {@code MAX_TOOL_ITERS × exec 上限} 重算）
+     * 是 Task 16 的裁定，这里只把"超时之后状态正确"从读码变成断言。
+     */
+    @Test
+    void 整轮超时之后沙盒以空串停且任务落失败() {
+        stubHistory();
+        when(modelFactory.create(any())).thenReturn(new HangingModel());
+        Sandbox sandbox = running();
+        when(lifecycle.acquire(3L, 1L, 7L)).thenReturn(sandbox);
+        when(lifecycle.exec(any(Sandbox.class), any(), any())).thenReturn(new ExecResult(0, "42", "", false));
+        when(lifecycle.currentFor(3L)).thenReturn(sandbox);
+        TaskQueue queue = mock(TaskQueue.class);
+        when(queue.claim()).thenReturn(task());
+
+        // 真过一遍 TaskPoller（生产构造、worker 是普通线程）：poll 立即返回，结局落在队列上。
+        // 断言用 timeout(...) 等 worker 落 outcome：整轮要耗满 120 秒才到点。
+        new TaskPoller(queue, service()).poll();
+
+        // 到点抛出的必须是"Timeout on blocking read"（Reactor block(Duration) 的措辞，实测）
+        // 而不是别的失败：轮询器的 catch(RuntimeException) 把它落成 FAILED
+        verify(queue, timeout(150_000)).fail(eq(7L), contains("Timeout on blocking read"));
+        verify(queue, never()).succeed(7L);
+        // 超时与成功、失败共用同一个 finally：沙盒停掉且 reason 是空串（M10 的第三个观测点）
+        verify(lifecycle).currentFor(3L);
+        verify(lifecycle).release(sandbox, "");
     }
 }

@@ -19,14 +19,17 @@ import java.util.List;
 import java.util.function.Supplier;
 
 /**
- * 沙盒的四个工具。每个任务实例化一个（ctx 在构造里），因此实例本身不共享、不缓存。
+ * 沙盒的四个工具。每个任务实例化一个（ctx 在构造里），实例本身不跨任务共享；
+ * 沙盒行是懒取的、缓存在这个实例里（Ruling 61）。
  *
  * <p>参数一律扁平 {@code @ToolParam}——这不是风格问题：无注解的 POJO 参数推出来的 schema 是
  * {@code properties={}}，模型只能调不能传参（探针实测结论）。
  *
- * <p>任何异常都在这里收口成结构化 JSON：模型拿到异常栈不会收敛，只会再试一次或原地打转。
- * 失败按 {@link SandboxFailureException} 的两档分开处置（spec §5），判档只读结构化的
- * {@code reason()}/{@code status()}，不匹配消息字串：
+ * <p>沙盒失败与运行时异常都在这里收口成结构化 JSON：模型拿到异常栈不会收敛，只会再试一次或原地打转。
+ * 边界要说清，别把这句读成"这个方法永远不往外丢异常"：收的是 {@link SandboxFailureException}（两档）
+ * 与 {@link RuntimeException}，{@code Error} 照原样逃；而且收口的是"被接住的那一次抛出"，
+ * 从 {@code catch} 体内再抛出来的东西同样会逃。失败按 {@link SandboxFailureException} 的两档
+ * 分开处置（spec §5），判档只读结构化的 {@code reason()}/{@code status()}，不匹配消息字串：
  * <ul>
  *   <li>{@link SandboxInstructionException}（容器回 4xx：路径越界、文件不存在、命令太长、沙盒正忙）
  *       是<b>这条指令</b>的问题——把容器的 {@code detail} 原样喂回去让模型自己改；
@@ -68,6 +71,12 @@ public class SandboxTools {
 
     /** 本 Agent 可见的工具名。不在这一列里的调用一律 TOOL_NOT_REGISTERED。 */
     private final List<String> toolNames;
+
+    /**
+     * 本轮取到的沙盒行：首次工具调用才 acquire，之后整轮复用同一行（Ruling 61）。
+     * 每个任务一个 SandboxTools 实例，这个字段就属于这一轮，不跨任务也不被别的实例看到。
+     */
+    private Sandbox sandbox;
 
     public SandboxTools(SandboxLifecycle lifecycle, SandboxCallContext context, List<String> toolNames) {
         this.lifecycle = lifecycle;
@@ -178,12 +187,21 @@ public class SandboxTools {
     }
 
     /**
-     * 取本 Agent 的沙盒（复用或新建）。
+     * 取本 Agent 的沙盒：<b>首次工具调用才 acquire</b>，之后整轮复用缓存的同一行（Ruling 61）。
+     *
+     * <p>不逐调用 acquire 有两个理由：一是调用次数会随模型行为无上界；二是行被回收器收走后，
+     * 下一次调用会拿着"同一个任务、同一个会话"的上下文悄悄重建一个 Pod——
+     * 与生命周期那一层"Task 15 会拿着这一行跨调用继续用"的契约相悖。缓存之后，
+     * "这一轮没沙盒了"仍由 {@link #guard} 如实报成沙盒级失败喂回模型（只上报、不重建），
+     * 重建留给下一个任务。
      *
      * @return 沙盒行
      */
     private Sandbox sandbox() {
-        return lifecycle.acquire(context.agentId(), context.userId(), context.taskId());
+        if (sandbox == null) {
+            sandbox = lifecycle.acquire(context.agentId(), context.userId(), context.taskId());
+        }
+        return sandbox;
     }
 
     /**
@@ -222,8 +240,11 @@ public class SandboxTools {
      * @return {@code {ok:false, reason, detail[, retryable]}}
      */
     private JSONObject failure(String toolName, SandboxFailureException ex) {
-        if (ex.reason() == SandboxFailureException.Reason.INSTRUCTION_REJECTED) {
-            SandboxInstructionException instruction = (SandboxInstructionException) ex;
+        // instanceof 而不是强转：理由位只由 SandboxInstructionException 硬编码产生，今天不会错档，
+        // 但错的那天 CCE 会从 catch 体内抛出（同级 catch 接不住）——那正是这一层绝不许发生的事。
+        // 档位对不上的那一行按沙箱级只上报处理（下面那条兜底），不猜。
+        if (ex.reason() == SandboxFailureException.Reason.INSTRUCTION_REJECTED
+            && ex instanceof SandboxInstructionException instruction) {
             log.debug("沙盒拒绝了这条指令 tool={} agent={} status={} retryable={}", toolName,
                 context.agentId(), instruction.status(), instruction.retryable());
             JSONObject json = new JSONObject().set("ok", false)

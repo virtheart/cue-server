@@ -40,6 +40,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -129,6 +130,54 @@ class SandboxToolLoopTest {
         }
     }
 
+    /** 一轮里发两次 sandbox_exec（两个不同命令）再收尾的脚本化模型：验"整轮只取一次沙盒"。 */
+    private static final class TwoCallsModel implements Model {
+
+        final AtomicInteger calls = new AtomicInteger();
+
+        @Override
+        public Flux<ChatResponse> stream(List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            if (calls.incrementAndGet() == 1) {
+                List<ContentBlock> uses = List.of(toolUse("call-1", "echo one"), toolUse("call-2", "echo two"));
+                return Flux.just(ChatResponse.builder()
+                    .id("r1").content(uses).finishReason("tool_calls").build());
+            }
+            return Flux.just(ChatResponse.builder()
+                .id("r2")
+                .content(List.of(TextBlock.builder().text("两条都跑完了").build()))
+                .finishReason("stop").build());
+        }
+
+        /** content 是入参的 JSON 文本：框架执行工具前校验的是它，不是 input（见类注释第 1 条）。 */
+        private static ContentBlock toolUse(String id, String command) {
+            Map<String, Object> args = Map.of("command", command);
+            return ToolUseBlock.builder().id(id).name("sandbox_exec")
+                .input(args).content(JSONUtil.toJsonStr(args)).build();
+        }
+
+        @Override
+        public String getModelName() {
+            return "two-calls";
+        }
+    }
+
+    /** 只发正文、从不发起 tool_use 的脚本化模型：验"这一轮没碰工具就一次都不取沙盒"。 */
+    private static final class ChatOnlyModel implements Model {
+
+        @Override
+        public Flux<ChatResponse> stream(List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            return Flux.just(ChatResponse.builder()
+                .id("r1")
+                .content(List.of(TextBlock.builder().text("今天不用动手").build()))
+                .finishReason("stop").build());
+        }
+
+        @Override
+        public String getModelName() {
+            return "chat-only";
+        }
+    }
+
     private static Sandbox running() {
         Sandbox sandbox = new Sandbox();
         sandbox.setId(9L);
@@ -192,5 +241,67 @@ class SandboxToolLoopTest {
             new SandboxCallContext(3L, 1L, 7L, "665f0c"));
 
         assertThat(toolkit.getToolNames()).isEmpty();
+    }
+
+    @Test
+    void 一轮里两次工具调用只取一次沙盒() {
+        SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
+        when(lifecycle.acquire(anyLong(), anyLong(), anyLong())).thenReturn(running());
+        when(lifecycle.exec(any(Sandbox.class), anyString(), any())).thenReturn(new ExecResult(0, "42", "", false));
+
+        Toolkit toolkit = new SandboxToolFactory(lifecycle)
+            .forTask(agent(), new SandboxCallContext(3L, 1L, 7L, "665f0c"));
+        try (ReActAgent reactAgent = ReActAgent.builder()
+            .name("palink-agent-3")
+            .sysPrompt("你是个爱动手的智能体。")
+            .model(new TwoCallsModel())
+            .toolkit(toolkit)
+            .maxIters(4)
+            .defaultSessionId("665f0c")
+            .stateStore(new InMemoryAgentStateStore())
+            .build()) {
+
+            Msg reply = reactAgent.call(
+                List.of(Msg.builder().role(MsgRole.USER).textContent("跑两条命令").build()),
+                RuntimeContext.builder().sessionId("665f0c").userId("1").build())
+                .block(Duration.ofSeconds(30));
+
+            assertThat(reply).isNotNull();
+            assertThat(reply.getTextContent()).contains("两条都跑完了");
+        }
+
+        // 两次工具调用、一次 acquire：首次工具调用才取、整轮复用同一行（Ruling 61）。
+        // 逐调用 acquire 的写法在这一条上会红成 2 次；多次 acquire 还有第二个代价——
+        // 行被回收器收走时下一次调用会在轮中悄悄重建 Pod。
+        verify(lifecycle, times(1)).acquire(anyLong(), anyLong(), anyLong());
+        verify(lifecycle, times(2)).exec(any(Sandbox.class), anyString(), any());
+    }
+
+    @Test
+    void 一轮里没有工具调用时一次沙盒都不取() {
+        // 懒取的另一半：这一轮压根没碰工具（纯聊天），沙盒一次都不该取——那正是"别为可能用到建 Pod"
+        SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
+
+        Toolkit toolkit = new SandboxToolFactory(lifecycle)
+            .forTask(agent(), new SandboxCallContext(3L, 1L, 7L, "665f0c"));
+        try (ReActAgent reactAgent = ReActAgent.builder()
+            .name("palink-agent-3")
+            .sysPrompt("你是个爱动手的智能体。")
+            .model(new ChatOnlyModel())
+            .toolkit(toolkit)
+            .maxIters(4)
+            .defaultSessionId("665f0c")
+            .stateStore(new InMemoryAgentStateStore())
+            .build()) {
+
+            Msg reply = reactAgent.call(
+                List.of(Msg.builder().role(MsgRole.USER).textContent("今天天气怎么样").build()),
+                RuntimeContext.builder().sessionId("665f0c").userId("1").build())
+                .block(Duration.ofSeconds(30));
+
+            assertThat(reply.getTextContent()).contains("今天不用动手");
+        }
+
+        verify(lifecycle, never()).acquire(anyLong(), anyLong(), anyLong());
     }
 }
