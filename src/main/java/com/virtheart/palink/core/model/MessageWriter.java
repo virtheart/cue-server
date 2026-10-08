@@ -7,8 +7,11 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
 import com.mongodb.client.model.ReturnDocument;
+import com.virtheart.palink.core.realtime.RealtimeEvent;
+import com.virtheart.palink.core.realtime.RealtimePublisher;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.springframework.beans.factory.annotation.Value;
@@ -22,13 +25,17 @@ import static com.mongodb.client.model.Updates.inc;
 import static com.mongodb.client.model.Updates.set;
 
 /**
- * 往会话里写一条消息：取号、插入、更新列表摘要，三步只在这里做一份。
+ * 往会话里写一条消息：取号、插入、更新列表摘要、发出叫醒事件，全都只在这里做一份。
  *
  * <p>用户发的和 Agent 回的走同一条路——"谁发的"只是参数。之前只有用户能写，
  * 等接 Agent 回复时再复制一遍取号逻辑，就会出现两套顺序口径。
  *
+ * <p>{@code append} 是实时事件的唯一发布点（spec §3.3）：所有消息（含将来②的工具/授权消息）
+ * 都从这里流过去——事件跟着落库一起发生，不需要在各个调用方各接一遍。
+ *
  * <p>库名从 {@code spring.mongodb.uri} 的路径段推导（.../cue），不在配置里落第二份。
  */
+@Slf4j
 @Component
 @RequiredArgsConstructor
 public class MessageWriter {
@@ -43,6 +50,9 @@ public class MessageWriter {
     private static final int DIGEST_MAX = 60;
 
     private final MongoClient mongoClient;
+
+    /** 发布口只挂在 append 这一处（spec §3.3）：用户发送、Agent 回复、将来②的工具消息都从这里流过去。 */
+    private final RealtimePublisher realtimePublisher;
 
     @Value("${spring.mongodb.uri}")
     private String mongoUri;
@@ -86,11 +96,14 @@ public class MessageWriter {
         // 存瞬时而不是 LocalDateTime：驱动把 LocalDateTime 按 UTC 编码，本地几点就当成几点存，
         // 读回来再套一次时区，界面上会整整差掉一个时区差（+08 时 04:46 发出去显示成 12:46）。
         Date now = new Date();
+        // digest 先算进局部变量：会话行的 lastDigest 与事件里的 digest 必须是同一份——
+        // 分两处 inline 各调一次 digest(content)，就是在等两套截断规则悄悄漂移（"一份口径只活在一个地方"）。
+        String digest = digest(content);
         Document conversation = conversations().findOneAndUpdate(eq("_id", cid),
             combine(inc("nextSeq", 1L),
                 set("lastMessageAt", now),
                 set("lastType", type),
-                set("lastDigest", digest(content)),
+                set("lastDigest", digest),
                 set("updateTime", now)),
             new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER));
         if (conversation == null) {
@@ -108,7 +121,30 @@ public class MessageWriter {
             .append("createTime", now)
             .append("updateTime", now);
         messages().insertOne(doc);
+        // 发布放在插入成功之后：事件的意思是"这有了一条新消息"，库里还没有就先叫醒客户端是骗人。
+        // userId/agentId 顺手从会话 post-image 上取——findOneAndUpdate 返回的 AFTER 文档本就带着这两个字段。
+        publishQuietly(conversation.getLong("userId"), RealtimeEvent.messageCreated(
+            conversationId, seq, conversation.getLong("agentId"),
+            senderType, type, digest, System.currentTimeMillis()));
         return doc;
+    }
+
+    /**
+     * 发布失败只记日志：调用点在消息落库路径上，推送正确性不归这一层管。
+     *
+     * <p>接口契约（{@link RealtimePublisher#publish}）已写明"不许外抛"，这里仍然自己兜一层——
+     * "写成功不受推送影响"是 append 对调用方的承诺，该落在这个类身上，而不是押在远端实现的自觉上
+     * （将来换 Redis pub/sub 版时，这个承诺不会跟着实现一起被换掉）。
+     *
+     * <p>故意不加 {@code @Async}：本机线程发几条 JSON 是微秒级；异步反而引入线程池与事件顺序问题，不值得。
+     */
+    private void publishQuietly(long userId, RealtimeEvent event) {
+        try {
+            realtimePublisher.publish(userId, event);
+        }
+        catch (RuntimeException ex) {
+            log.warn("新消息事件推送失败，不影响落库 user={} type={}", userId, event.type(), ex);
+        }
     }
 
     /**
