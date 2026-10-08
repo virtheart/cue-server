@@ -55,7 +55,10 @@ public interface SandboxMapper extends MPJBaseMapper<Sandbox> {
     /**
      * 状态迁移，带前置状态条件——并发迁移时只有先到的一方改得动。
      *
-     * <p>合法边只有 {@code RESERVED→STARTING→RUNNING→RELEASING} 这条前进链和"任一非终态→FAILED/LOST"：
+     * <p>合法边只有 {@code RESERVED→STARTING→RUNNING→RELEASING} 这条前进链、"任一非终态→FAILED/LOST"，
+     * 以及 {@code STARTING→RELEASING} 这一条<b>由 spec §3.3 授权的停档边</b>（Ruling 41：建 Pod 结果未知时
+     * 留住非终态行交回收器按 {@code pod_name} 对账；同一句 {@code transition} 也用于
+     * {@code release()} 从 RESERVED/STARTING 那一行岔进"停"这一档）：
      * 这条 SQL 只比对 {@code from}，不审查 {@code to}，所以 {@code RELEASED→RUNNING} 它照样改得动
      * （那会复活一行带着 {@code released_at} 的死沙盒），{@code markTerminal} 同样不要求 {@code to} 是终态——
      * 两道都由调用方（Task 13 的生命周期）自己守，因为 MySQL 会按新 state 重算 active_flag，

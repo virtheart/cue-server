@@ -54,8 +54,11 @@ import java.util.Objects;
  * <p><b>状态迁移全部走带前置条件的 {@code transition(id, from, to, …)}</b>，返回 0 就是
  * "被并发改走了"（回收器或另一个请求），当场不接管。{@code renewExpiresAt} 与
  * {@code markTerminal} 收的都是 {@code active_flag = 1}，返回值同样是"这行还归我管吗"——
- * 返回 0 时<b>不</b>把内存里那份改成 {@code RELEASED}/{@code FAILED}：Task 15 会跨调用持有这个对象，
- * 而 {@code requireRunning} 读的就是内存状态，说它是终态等于让它继续往一条不归我们管的行上发命令。
+ * 返回 0 时内存里那份<b>既不许多说成 {@code RELEASED}/{@code FAILED}</b>（收尾的不是我们，
+ * 那是句谎话）<b>也不许留在 {@code RUNNING}</b>（{@code requireRunning} 只放行 RUNNING，
+ * 留着它就等于让 Task 15 把命令发到一条已经不归我们管的行上）。{@code release} 那一档因此
+ * 改成为 {@code RELEASING}：那是我们请求过、而并发的另一方很可能正持有的状态（Ruling 45①）；
+ * 建失败那一档保持原状——那个对象本来就交不出去。
  * 这一层不加分布式锁：真正的仲裁者是数据库那一条唯一键。
  *
  * <p><b>执行面不改档</b>：{@code exec}/{@code readFile} 等一律原样抛出网关的那两档异常——
@@ -248,8 +251,11 @@ public class SandboxLifecycle {
      * 因为那一行此时<b>还留在非终态里占住 {@code uk_agent_active}</b>，只有回收器能放它走。
      *
      * <p>{@code markTerminal} 返回 0 是"这行已经不归我管"（类注释里的读法），此时内存里那份
-     * <b>不</b>改成 {@code RELEASED}：Task 15 会拿着这一行跨调用继续用，而 {@code requireRunning}
-     * 读的就是内存状态——把它说成已释放等于让它往一条别人正在收的行上发命令（复核 M4）。
+     * 改成 {@code RELEASING} 而不是 {@code RELEASED}（复核 M4 + Ruling 45①）：Task 15 会拿着这一行
+     * 跨调用继续用，而 {@code requireRunning} 读的就是内存状态——说成已释放是替别人认领了收尾，
+     * 而留在 {@code RUNNING} 更糟：{@code requireRunning} 只挡非 RUNNING，那一档会把命令一路放进
+     * 网关，换来一个本来不该由执行面去解释的 404。两条写都输竞争时（{@code transition} 也落 0 行）
+     * 这一句赋值是唯一还在说真话的状态，也因此<b>不</b>回读整行。
      *
      * <p>幂等：已经终态的行直接返回（重复调用、从 finally 再走一次都是常态）；
      * K8s 的 delete 本身对"Pod 本来就不在"不报错，所以这里不先问 {@code podGone}
@@ -298,8 +304,14 @@ public class SandboxLifecycle {
             return;
         }
         if (settled == 0) {
+            // 那一行已经被并发的另一方打成终态（多半是回收器），而它的 Pod 刚被我们删过或正被人删。
+            // 内存里既不许说成 RELEASED（M4：那是"我收的"这句假话），也不许留在 RUNNING——
+            // 留着 RUNNING，Task 15 就会拿着这个对象继续 exec，一路撞进网关换回一个 404；
+            // 说成 RELEASING 才是实情（那是我们请求过、而另一方很可能正持有的状态），
+            // 由 requireRunning 挡在生命周期层（Ruling 45①）。不回读整行：那多出来的一次查询只在竞争里出现。
             log.warn("沙盒 {} 的 markTerminal 影响 0 行：那一行已经不归本层管（多半已被回收器收走），"
-                + "内存里不改成 RELEASED", sandbox.getId());
+                + "内存里改成 RELEASING 而不是 RELEASED", sandbox.getId());
+            sandbox.setState(SandboxStates.RELEASING);
             return;
         }
         sandbox.setState(SandboxStates.RELEASED);
@@ -484,7 +496,10 @@ public class SandboxLifecycle {
      */
     private String settleFailed(Sandbox sandbox, SandboxHandle handle, Throwable ex) {
         String reason = buildFailureReason(ex);
-        int settled;
+        // null 与 0 是两种病：null = 这条语句数据库根本没执行成（连接断了、锁等待超时），
+        // 0 = 执行了而没落到那一行（被回收器或并发的另一方改走了）。Ruling 45④：以前抛出也记成 0，
+        // 于是每一次连接级故障都被诊断成"竞争"，运维看见"影响 0 行"就不会再去查库连通性。
+        Integer settled;
         try {
             settled = sandboxMapper.markTerminal(sandbox.getId(), SandboxStates.FAILED, reason);
         }
@@ -492,14 +507,17 @@ public class SandboxLifecycle {
             // Ruling 40：这里也一样——本层的失败出口不许变成"行还留在非终态里而只有日志能证明我们试过"
             log.error("沙盒 {} 没能打上 FAILED：这一行还留在非终态里占住 uk_agent_active，"
                 + "Agent {} 会被卡到兜底回收为止", sandbox.getId(), sandbox.getAgentId(), exWhile);
-            settled = 0;
+            settled = null;
         }
-        if (settled == 0) {
-            // 库里那一行已经不归本层管（或压根没打上），内存里就说成 FAILED 是让下一个拿着这行的人信一句假话
-            log.warn("沙盒 {} 的 markTerminal 影响 0 行：那一行已经不归本层管（被回收器或并发的另一方改走了），"
-                + "内存里不改成 FAILED", sandbox.getId());
-        } else {
-            sandbox.setState(SandboxStates.FAILED);
+        if (settled != null) {
+            if (settled == 0) {
+                // 库里那一行已经不归本层管，内存里说成 FAILED 是让下一个拿着这行的人信一句假话
+                log.warn("沙盒 {} 的 markTerminal 影响 0 行：那一行已经不归本层管（被回收器或并发的另一方改走了），"
+                    + "内存里不改成 FAILED", sandbox.getId());
+            }
+            else {
+                sandbox.setState(SandboxStates.FAILED);
+            }
         }
         if (handle != null) {
             // 行已经终态就不再计容量，而容器还在吃节点：账上看不见它，只有对账能看见，
@@ -528,8 +546,11 @@ public class SandboxLifecycle {
      * <b>之前</b>就写进那一行的，K8s 的 delete 按名字幂等——能删掉就把真实占用还回去，删不掉也只记 warn
      * （那一行已经是 RELEASING，回收器按 pod_name 认得它）。
      *
-     * <p>用的还是既有那条 {@code transition(id, from, RELEASING, reason)}，不新增 SQL：
-     * 迁移表里"任一非终态 → RELEASING"本来就是停这一路的边。
+     * <p>用的还是既有那条 {@code transition(id, from, RELEASING, reason)}，不新增 SQL，
+     * 但走的是 {@code STARTING→RELEASING} 这一条<b>由 spec §3.3 授权的停档边</b>（Ruling 41）：
+     * §3.3 要求"建 Pod 超时标 RELEASING 交回收器对账"，而迁移表里前进链本来是
+     * {@code RESERVED→STARTING→RUNNING→RELEASING}——这一跳是从链中间岔进"停"那一档的，
+     * 不是既有的前进边（{@code SandboxMapper} 的注释已把这条边一并列出）。
      *
      * @param sandbox 已经插进去的那一行
      * @param ex      失败原因
@@ -556,7 +577,10 @@ public class SandboxLifecycle {
         try {
             gateway.deletePod(clusterOf(sandbox), handle(sandbox));
         }
-        catch (RuntimeException exWhile) {
+        catch (Throwable exWhile) {
+            // Ruling 45②：这里只接 RuntimeException 不够。同一个 NoClassDefFoundError 完全可能在
+            // 删除那一侧再来一次，从本方法逃出去就会顶掉 start() 承诺"原样抛出"的那个原始 Error
+            // （口径同 Ruling 34）。删除本来就是尽力而为：失败只记日志，行已由上面转成 RELEASING。
             log.warn("按 pod_name 删那个可能存在的半成品 Pod 失败，交给兜底回收 id={} pod={}",
                 sandbox.getId(), sandbox.getPodName(), exWhile);
         }

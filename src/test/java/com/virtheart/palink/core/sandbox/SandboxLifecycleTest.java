@@ -125,6 +125,9 @@ class SandboxLifecycleTest {
         /** {@code NoClassDefFoundError} 那一档：Error 不是 RuntimeException，字段得分开。 */
         Error failCreateError;
 
+        /** 同上，但落在尽力删除那一步：Ruling 45② 要的就是"第二个 Error 不许顶掉第一个"。 */
+        Error failDeleteError;
+
         /** waitReady 实际拿到的秒数——STARTING 预算的唯一可见证据。 */
         Long readyTimeoutSeconds;
 
@@ -164,6 +167,9 @@ class SandboxLifecycleTest {
         public void deletePod(K8sCluster cluster, SandboxHandle handle) {
             deleted.add(handle);
             record("delete");
+            if (failDeleteError != null) {
+                throw failDeleteError;
+            }
             if (failDelete != null) {
                 throw failDelete;
             }
@@ -628,6 +634,28 @@ class SandboxLifecycleTest {
             assertThat(text).contains("markTerminal").contains("0 行"));
     }
 
+    /**
+     * Ruling 45④：{@code markTerminal} <b>抛出</b>与<b>返回 0 行</b>是两件事，日志不许共用一句。
+     * 前者是"数据库根本没执行这条语句"（连接断了、锁等待超时），后者才是"被回收器或并发的另一方
+     * 改走了"。旧写法抛出时也把 {@code settled} 记成 0，于是每一次连接级故障都被诊断成竞争，
+     * 而运维看见"影响 0 行"就不会再去查数据库连通性。
+     */
+    @Test
+    void 建沙盒失败而markTerminal抛出时不说成影响0行() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        when(mapper.markTerminal(any(), anyString(), anyString()))
+            .thenThrow(new DataAccessResourceFailureException("cue_sandbox 连不上"));
+        gateway.failCreate = new SandboxUnavailableException(SandboxFailureException.Reason.POD_API_FAILURE,
+            "/pods", 403, "创建 Pod 失败：pods is forbidden");
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L)).isInstanceOf(SandboxUnavailableException.class);
+
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text)
+            .contains("没能打上 FAILED").contains("uk_agent_active"));
+        assertThat(loggedMessages()).allSatisfy(text ->
+            assertThat(text).as("语句抛出时不许说成'影响 0 行'——那是竞争，不是连接故障").doesNotContain("影响 0 行"));
+    }
+
     @Test
     void healthz不通时把日志尾部写进停止原因() {
         when(mapper.selectActiveByAgent(3L)).thenReturn(null);
@@ -795,6 +823,50 @@ class SandboxLifecycleTest {
         assertNoNonTerminalRowBehind(mapper, true);
     }
 
+    /**
+     * Ruling 45③：RELEASING 那一跳的 {@code catch (RuntimeException)} 以前<b>一条测试都没有</b>——
+     * 把它删掉，全套照绿，而 {@code acquire} 从此裸抛 {@code DataAccessException}，
+     * 正好破掉 M6 刚写进类注释的那条契约（对外只有"交出 RUNNING"与沙箱级两种结局）。
+     */
+    @Test
+    void 结果未知收尾时transition抛出也只归沙箱级() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        gateway.failCreate = new IllegalStateException("Socket timeout while creating the pod");
+        when(mapper.transition(any(), eq(SandboxStates.STARTING), eq(SandboxStates.RELEASING), anyString()))
+            .thenThrow(new DataAccessResourceFailureException("cue_sandbox 连不上"));
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L))
+            .isInstanceOf(SandboxUnavailableException.class)
+            .hasMessageContaining("Socket timeout");     // 数据库异常不许顶掉原始失败原因
+
+        // 账本写不进去不等于什么都不做：按 pod_name 的尽力删除照做，行留给回收器按 expires_at 收
+        assertThat(gateway.deleted).singleElement()
+            .satisfies(handle -> assertThat(handle.podName()).isEqualTo(harness.insertedPodNames.get(0)));
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text)
+            .contains("没能转成 RELEASING").contains("兜底回收"));
+    }
+
+    /**
+     * Ruling 45②：尽力删除那一步只 catch {@code RuntimeException} 是不够的。
+     * 同一个 {@code NoClassDefFoundError} 完全可能在删除那一侧再来一次，从 {@code settleReleasing}
+     * 里第二次抛出来就会把 {@code start()} 承诺"原样抛出"的那个<b>原始</b> Error 顶掉——
+     * 运维拿到的栈指向删除，而真正坏掉的是创建那一步（口径同 Ruling 34）。
+     */
+    @Test
+    void 结果未知收尾时删除再炸出Error也不许顶掉原始Error() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        gateway.failCreateError = new NoClassDefFoundError("原始 Error：agent 依赖不在镜像里");
+        gateway.failDeleteError = new AssertionError("第二个 Error：删除时又炸");
+
+        Throwable thrown = catchThrowable(() -> lifecycle.acquire(3L, 1L, 7L));
+
+        assertThat(thrown).isInstanceOf(NoClassDefFoundError.class)
+            .hasMessage("原始 Error：agent 依赖不在镜像里");
+        // 收口照做：行转成 RELEASING 留给对账；第二次 Error 既不顶掉原始 Error，也不许伪装成"没事"
+        verify(mapper).transition(any(), eq(SandboxStates.STARTING), eq(SandboxStates.RELEASING), anyString());
+        assertNoNonTerminalRowBehind(mapper, true);
+    }
+
     @Test
     void currentFor只查不建() {
         Sandbox running = existing(SandboxStates.RUNNING);
@@ -907,6 +979,30 @@ class SandboxLifecycleTest {
 
         assertThat(sandbox.getState()).isEqualTo(SandboxStates.RELEASING);
         assertThat(loggedMessages()).anySatisfy(text -> assertThat(text).contains("0 行"));
+    }
+
+    /**
+     * Ruling 45①：两条写<b>都</b>输竞争时内存里也不许留 RUNNING。
+     * {@code transition} 落 0 行（没打上 RELEASING）、{@code markTerminal} 也落 0 行（那一行已被
+     * 并发的另一方打成终态），而 Pod 已经删了——此时内存说 RUNNING，Task 15 就会拿着这个对象
+     * 继续 exec，一路撞进网关换回一个 404；说成 RELEASING 才由 {@code requireRunning} 在生命周期层挡下。
+     * 修法只有这一行赋值，<b>不</b>回读整行（那多出来的一次查询只在竞争里出现，不值）。
+     */
+    @Test
+    void release两条写都输竞争时内存停在RELEASING而不是RUNNING() {
+        when(mapper.transition(any(), anyString(), anyString(), anyString())).thenReturn(0);
+        when(mapper.markTerminal(any(), anyString(), anyString())).thenReturn(0);
+        Sandbox sandbox = existing(SandboxStates.RUNNING);
+
+        lifecycle.release(sandbox, "任务结束");
+
+        assertThat(gateway.calls).as("两条写都输了，删除照做（Pod 才是真正吃节点的东西）").contains("delete");
+        assertThat(sandbox.getState())
+            .as("那一行已终态而 Pod 已删：说成 RUNNING 等于让调用方去撞网关的 404")
+            .isEqualTo(SandboxStates.RELEASING);
+        assertThatThrownBy(() -> lifecycle.exec(sandbox, "echo 1", null))
+            .as("requireRunning 必须挡在生命周期层，而不是把命令发到没有 Pod 的地方")
+            .isInstanceOf(SandboxUnavailableException.class);
     }
 
     /**
