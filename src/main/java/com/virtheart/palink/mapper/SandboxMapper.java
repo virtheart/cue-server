@@ -152,7 +152,7 @@ public interface SandboxMapper extends MPJBaseMapper<Sandbox> {
     List<Sandbox> selectReleasing();
 
     /**
-     * 非终态沙盒按状态分组计数（回收器与观测用）。
+     * 非终态沙盒按状态分组计数（观测用；回收器不查这一条——它按上面四条扫描各取自己的行）。
      *
      * @return 每行含 state 与 cnt
      */

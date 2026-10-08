@@ -75,7 +75,11 @@ public class Sandbox {
     /** 兜底回收时刻。 */
     private LocalDateTime expiresAt;
 
-    /** 停止原因，空串表示正常停止。 */
+    /**
+     * 停止原因。判断"是否正常停止"的权威信号是<b>终态 {@code RELEASED}</b>（连带 {@code released_at}
+     * 已落），不是这一列空不空：回收器 {@code SandboxReaper.preserve()} 会刻意把空串改写成自己那句叙述，
+     * 而那条非空叙述正是"调用方的 {@code finally} 没跑成"的唯一证据。
+     */
     private String stopReason;
 
     /** 进入终态的时刻。 */

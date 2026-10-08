@@ -47,6 +47,12 @@ import static org.mockito.Mockito.when;
  * 任何以后要解开的凭据，所以这把钥匙在这里是无害的。正式库上绝不这么跑
  * （同 {@link K8sClusterRegisterTest} 的告诫：命令行的钥匙压过 .env，会把真实行加密成再也解不开的密文）。
  *
+ * <p><b>临时库还必须与应用的时区一致</b>：容器化的 MySQL 默认 UTC，而这套断言比的是 {@code NOW(3)}
+ * 与 Java 侧写进去的 {@code LocalDateTime}——过期那一组的 {@code expires_at}、以及 {@code create_time}
+ * 阈值那一组（200 秒/5 分钟那两条），差 8 小时就全反。跑一次性容器时带 {@code -e TZ=Asia/Shanghai}，
+ * 或先 {@code SELECT NOW()} 确认它答的就是宿主机时间
+ * （生产 JDBC URL 本来就带 {@code serverTimezone=Asia/Shanghai}，无新增风险）。
+ *
  * <p>每条测试自己清自己的行（agent_id 用 -D 传进来的专用值），并且<b>不靠事务回滚</b>——
  * 唯一键的行为要看真实数据，回滚会让第二次插入根本看不见第一次。
  *
