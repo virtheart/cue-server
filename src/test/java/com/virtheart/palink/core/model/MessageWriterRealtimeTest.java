@@ -1,15 +1,24 @@
 package com.virtheart.palink.core.model;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxy;
+import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.ReturnDocument;
 import com.virtheart.palink.core.realtime.RealtimeEvent;
 import com.virtheart.palink.core.realtime.RealtimePublisher;
 import org.bson.BsonValue;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.bson.types.ObjectId;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -47,6 +56,32 @@ class MessageWriterRealtimeTest {
 
     private final RecordingPublisher publisher = new RecordingPublisher();
 
+    /**
+     * 隔离用例会按设计触发 {@code publishQuietly} 的带栈 warn：收进内存，裸跑输出保持干净
+     * （9 处既有先例的同一做法），同时把"恰好一条 WARN"钉成断言——"不影响落库"不等于无声无息。
+     */
+    private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
+
+    @BeforeEach
+    void setUp() {
+        logs.start();
+        Logger logger = logger();
+        logger.addAppender(logs);
+        logger.setAdditive(false);     // 只收进内存里的列表，不把带栈的 warn 刷进裸跑输出
+    }
+
+    @AfterEach
+    void tearDown() {
+        Logger logger = logger();
+        logger.detachAppender(logs);
+        logger.setAdditive(true);
+        logs.stop();
+    }
+
+    private static Logger logger() {
+        return (Logger) LoggerFactory.getLogger(MessageWriter.class);
+    }
+
     @Test
     void append成功后发布一条messageCreated且字段与会话行一致() {
         // 长且带换行的内容：逼 digest 真的截断并按规则压掉换行，而不是把原文/另一套换算塞进事件
@@ -75,7 +110,11 @@ class MessageWriterRealtimeTest {
 
         // digest 必须复用写进会话行的那一份：从 findOneAndUpdate 的 $set 里把 lastDigest 抠出来，逐一对照
         ArgumentCaptor<Bson> update = ArgumentCaptor.forClass(Bson.class);
-        verify(conversations).findOneAndUpdate(any(Bson.class), update.capture(), any(FindOneAndUpdateOptions.class));
+        ArgumentCaptor<FindOneAndUpdateOptions> options = ArgumentCaptor.forClass(FindOneAndUpdateOptions.class);
+        verify(conversations).findOneAndUpdate(any(Bson.class), update.capture(), options.capture());
+        assertThat(options.getValue().getReturnDocument())
+            .as("必须是 AFTER：事件的 userId/agentId/seq 全从那版 post-image 上取，改回 BEFORE 事件字段就全 null 了")
+            .isEqualTo(ReturnDocument.AFTER);
         String storedDigest = storedLastDigest(update.getValue());
         assertThat(data.get("digest"))
             .as("事件 digest 与写进会话行的 lastDigest 必须是同一份——两处各自换算就是两套截断规则在等漂移")
@@ -115,6 +154,15 @@ class MessageWriterRealtimeTest {
         verify(messages).insertOne(inserted.capture());
         assertThat(inserted.getValue().getLong("seq")).as("消息照常落库，seq 是会话文档分配的号").isEqualTo(7L);
         assertThat(inserted.getValue().getString("content")).isEqualTo("回复到达");
+
+        assertThat(logs.list)
+            .filteredOn(event -> event.getLevel() == Level.WARN)
+            .as("发布失败必须留下恰好一条 WARN：失败信号不吞掉、也不重复刷屏（测试输出改由内存捕获）")
+            .singleElement()
+            .satisfies(event -> {
+                assertThat(event.getFormattedMessage()).contains("新消息事件推送失败", "user=7");
+                assertThat(event.getThrowableProxy()).isInstanceOf(ThrowableProxy.class);
+            });
     }
 
     private MessageWriter writerWith(RealtimePublisher realtimePublisher) {

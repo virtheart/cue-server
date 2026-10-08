@@ -1,7 +1,15 @@
 package com.virtheart.palink.core.realtime;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxy;
+import ch.qos.logback.core.read.ListAppender;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
@@ -34,6 +42,32 @@ class WebSocketEventHubTest {
         RealtimeEvent.messageCreated("66f0", 42L, 7L, "AGENT", "TEXT", "这条消息的摘要", 1759999999999L);
 
     private final WebSocketEventHub hub = new WebSocketEventHub();
+
+    /**
+     * register 的 INFO 与死连接摘除的带栈 WARN 都按设计会打：收进内存，裸跑输出保持干净
+     * （9 处既有先例的同一做法），死连接那条顺带钉成断言。
+     */
+    private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
+
+    @BeforeEach
+    void setUp() {
+        logs.start();
+        Logger logger = logger();
+        logger.addAppender(logs);
+        logger.setAdditive(false);     // 只收进内存里的列表，不把带栈的 warn 刷进裸跑输出
+    }
+
+    @AfterEach
+    void tearDown() {
+        Logger logger = logger();
+        logger.detachAppender(logs);
+        logger.setAdditive(true);
+        logs.stop();
+    }
+
+    private static Logger logger() {
+        return (Logger) LoggerFactory.getLogger(WebSocketEventHub.class);
+    }
 
     @Test
     void 同一用户两条连接都收到() throws Exception {
@@ -90,6 +124,15 @@ class WebSocketEventHubTest {
         verify(dead, times(1))
             .sendMessage(any(TextMessage.class));
         verify(alive, times(2)).sendMessage(any(TextMessage.class));
+
+        assertThat(logs.list)
+            .filteredOn(event -> event.getLevel() == Level.WARN)
+            .as("摘除死连接必须留下恰好一条 WARN（带原始 IOException）：摘除动作静默，日志是唯一痕迹")
+            .singleElement()
+            .satisfies(event -> {
+                assertThat(event.getFormattedMessage()).contains("推送失败，摘除死连接", "session=dead");
+                assertThat(event.getThrowableProxy()).isInstanceOf(ThrowableProxy.class);
+            });
     }
 
     @Test

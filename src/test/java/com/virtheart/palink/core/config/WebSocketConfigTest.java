@@ -1,9 +1,16 @@
 package com.virtheart.palink.core.config;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.virtheart.palink.core.realtime.RealtimeHandshakeInterceptor;
 import com.virtheart.palink.core.realtime.RealtimeWebSocketHandler;
 import jakarta.websocket.server.ServerContainer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.mock.web.MockServletContext;
 import org.springframework.web.socket.WebSocketHandler;
 import org.springframework.web.socket.config.annotation.EnableWebSocket;
@@ -35,6 +42,29 @@ import static org.mockito.Mockito.verify;
 class WebSocketConfigTest {
 
     private static final String SERVER_CONTAINER_ATTRIBUTE = "jakarta.websocket.server.ServerContainer";
+
+    /** 降级分支的 warn 由 mock 上下文用例按设计触发（"跳过 + 一条 warn"，不是静默）：收进内存，裸跑输出保持干净。 */
+    private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
+
+    @BeforeEach
+    void setUp() {
+        logs.start();
+        Logger logger = logger();
+        logger.addAppender(logs);
+        logger.setAdditive(false);     // 只收进内存里的列表，不把 warn 刷进裸跑输出
+    }
+
+    @AfterEach
+    void tearDown() {
+        Logger logger = logger();
+        logger.detachAppender(logs);
+        logger.setAdditive(true);
+        logs.stop();
+    }
+
+    private static Logger logger() {
+        return (Logger) LoggerFactory.getLogger(WebSocketConfig.class);
+    }
 
     @Test
     void 端点注册在ws路径且带握手拦截器() {
@@ -89,6 +119,12 @@ class WebSocketConfigTest {
         assertThatCode(container::afterPropertiesSet)
             .as("mock web 环境拿不到真 ServerContainer；原类在这里 Assert 失败，PalinkApplicationTests 整类红（实测）")
             .doesNotThrowAnyException();
+
+        assertThat(logs.list)
+            .filteredOn(event -> event.getLevel() == Level.WARN)
+            .as("降级不是静默：跳过时恰好留一条 warn（生产 javadoc 明示的'跳过 + 一条 warn'）")
+            .singleElement()
+            .satisfies(event -> assertThat(event.getFormattedMessage()).contains(SERVER_CONTAINER_ATTRIBUTE));
     }
 
     @Test
