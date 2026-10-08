@@ -7,11 +7,13 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Pod 规格的四个点都是"错了就白跑一轮"的地方：
+ * Pod 规格的几个点都是"错了就白跑一轮"的地方：
  * readiness 探针没配则等就绪等的是容器起没起而不是 agent 能不能用；
  * activeDeadlineSeconds 没配则服务端崩了之后容器永远活着；
  * requests/limits 没配则配额算的是假的、K8s 也拦不住越界；
- * restartPolicy=Never 没配则 agent 退出会被kubelet 反复重启，把一次失败变成一只僵尸。
+ * restartPolicy=Never 没配则 agent 退出会被kubelet 反复重启，把一次失败变成一只僵尸；
+ * 资源那两列是可空的 Integer，不兜底就拼出 "nullm"；
+ * 提权那两条口子（allowPrivilegeEscalation、capabilities）留着，uid 1000 就只是起点不是边界。
  */
 class PodSpecFactoryTest {
 
@@ -87,5 +89,42 @@ class PodSpecFactoryTest {
         assertThat(pod.getSpec().getTerminationGracePeriodSeconds()).isZero();
         assertThat(pod.getSpec().getNodeSelector()).isEmpty();
         assertThat(pod.getSpec().getAffinity()).isNull();
+    }
+
+    /**
+     * README "暴露面"一节把这两项点给 Task 12/13：{@code allowPrivilegeEscalation: false} 与
+     * {@code capabilities: drop [ALL]}。成本是零，收益是"非 root"不再只是一个起点——
+     * Pod 里跑的是模型写的代码，setuid 位与 capability 继承任何一条留着，uid 1000 都能自己抬回 root。
+     */
+    @Test
+    void 提权的两条口子都堵上() {
+        Pod pod = PodSpecFactory.devPod(sandbox(), new SandboxProperties());
+
+        assertThat(pod.getSpec().getContainers().get(0).getSecurityContext().getAllowPrivilegeEscalation()).isFalse();
+        assertThat(pod.getSpec().getContainers().get(0).getSecurityContext().getCapabilities().getDrop())
+            .containsExactly("ALL");
+    }
+
+    /**
+     * 账本上那两列是 Integer（可空）。旧写法直接 {@code String.valueOf(null) + "m"} 会拼出
+     * {@code Quantity("nullm")}：要么当场炸在 API Server，要么被放过成一个说不清的数。
+     * 缺值退回档位值而不是退回 0——0 的 Pod 会被判成 BestEffort，节点有压力时最先驱逐的就是它。
+     */
+    @Test
+    void 账本行没给资源时退回档位值而不是nullm() {
+        Sandbox row = sandbox();
+        row.setCpuMillis(null);
+        row.setMemoryMb(null);
+
+        Pod pod = PodSpecFactory.devPod(row, new SandboxProperties());
+
+        assertThat(pod.getSpec().getContainers().get(0).getResources().getLimits())
+            .containsEntry("cpu", new io.fabric8.kubernetes.api.model.Quantity("1000m"))
+            .containsEntry("memory", new io.fabric8.kubernetes.api.model.Quantity("1024Mi"));
+        // requests 与 limits 同值这条不能被兜底路径绕过
+        assertThat(pod.getSpec().getContainers().get(0).getResources().getRequests())
+            .isEqualTo(pod.getSpec().getContainers().get(0).getResources().getLimits());
+        assertThat(pod.getSpec().getContainers().get(0).getResources().getLimits().get("cpu").getAmount())
+            .doesNotContain("null");
     }
 }

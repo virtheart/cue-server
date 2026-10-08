@@ -13,14 +13,12 @@ package com.virtheart.palink.core.sandbox;
  *
  * <p>{@link #status()} 一般是 agent 回的那个 4xx；只有一种情况不是：入参大到还没出网关就被拦下时
  * 是网关自己给的 413——那一趟请求根本没发到容器。
+ *
+ * <p>与 {@link SandboxUnavailableException} 的共同父类是 {@link SandboxFailureException}：
+ * catch 那一个类型就能接住"任何一种沙箱失败"；这一档的 {@link #reason()} 恒为
+ * {@link Reason#INSTRUCTION_REJECTED}，包括入参大到还没出网关就被拦下那种（同一处置：喂回模型，不重建 Pod）。
  */
-public class SandboxInstructionException extends RuntimeException {
-
-    /** agent 回的状态码（400/404/411…），落在消息里，排查时不必再翻日志。 */
-    private final int status;
-
-    /** 打的是哪条 agent 路径（/exec、/files/read…）。 */
-    private final String agentPath;
+public class SandboxInstructionException extends SandboxFailureException {
 
     /** agent 的 {@code detail}（拿不到时是响应体摘要）。 */
     private final String detail;
@@ -35,26 +33,19 @@ public class SandboxInstructionException extends RuntimeException {
      * @param retryable 是否值得重试
      */
     public SandboxInstructionException(int status, String agentPath, String detail, boolean retryable) {
-        super("沙箱拒绝了这条指令（HTTP " + status + "，" + agentPath + "）：" + detail
-            + (retryable ? "〔可重试：换一个时刻再发〕" : ""));
-        this.status = status;
-        this.agentPath = agentPath;
+        super(Reason.INSTRUCTION_REJECTED, agentPath, status,
+            "沙箱拒绝了这条指令（HTTP " + status + "，" + agentPath + "）：" + detail
+                + (retryable ? "〔可重试：换一个时刻再发〕" : ""),
+            null);
         this.detail = detail;
         this.retryable = retryable;
     }
 
     /**
-     * @return agent 回的状态码
+     * @return agent 回的状态码（网关就地拒下的 413 是网关给的，不是 agent 给的）
      */
     public int status() {
-        return status;
-    }
-
-    /**
-     * @return 哪条 agent 路径拒的
-     */
-    public String agentPath() {
-        return agentPath;
+        return httpStatus();
     }
 
     /**

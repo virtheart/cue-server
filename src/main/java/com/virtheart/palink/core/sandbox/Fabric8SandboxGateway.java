@@ -8,7 +8,12 @@ import com.virtheart.palink.core.k8s.K8sClientFactory;
 import com.virtheart.palink.entity.K8sCluster;
 import com.virtheart.palink.entity.Sandbox;
 import io.fabric8.kubernetes.api.model.Pod;
+import io.fabric8.kubernetes.client.Config;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientException;
+import io.fabric8.kubernetes.client.RequestConfig;
+import io.fabric8.kubernetes.client.RequestConfigBuilder;
+import io.fabric8.kubernetes.client.http.HttpClient;
 import io.fabric8.kubernetes.client.http.HttpRequest;
 import io.fabric8.kubernetes.client.http.HttpResponse;
 import lombok.extern.slf4j.Slf4j;
@@ -19,10 +24,15 @@ import java.io.IOException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 /**
  * 走 fabric8 + API Server 的 pod proxy。
@@ -48,6 +58,26 @@ import java.util.concurrent.TimeoutException;
  *   </li>
  * </ol>
  *
+ * <p><b>执行通道一次就是只有一次（零重试）</b>：fabric8 的 HTTP 层默认会替我们把请求重发。
+ * 对着 7.8.0 的源码确认过这条链：{@code sendAsync(req, String.class)} →
+ * {@code HttpResponse.SupportedResponses.STRING} → {@code SendAsyncUtils.string/bytes} →
+ * {@code StandardHttpClient.consumeBytes} → {@code retryWithExponentialBackoff}，而它的
+ * {@code shouldRetry} 命中条件是 <b>429、{@code code >= 500}、以及任何 IOException</b>，
+ * 参数取自客户端上的 {@link RequestConfig} 标签（默认 10 次、起始 100 ms 指数退避）。
+ * 对 K8s 的 GET/watch 这是对的，对 {@code /exec} 是错的：agent 回一个 500，
+ * 模型写的那条命令就会被重跑最多 11 次（{@code rm -rf}、{@code pip install}、写文件都不幂等）；
+ * 一次 {@code send()} 读超时之后，若我们已经宣布"这个沙箱没了"，后台那个重试循环还在往同一个容器里发。
+ * 所以打 agent 的那条通道是从集群客户端 {@code newBuilder()} 派生出来的<b>零重试</b>客户端
+ * （{@link #agentChannel}），K8s 的 DSL 仍旧用父客户端、重试不动。派生是廉价的——
+ * {@code copy(client)} 之后 {@code build()} 复用父客户端的 Vert.x 连接池与全部拦截器
+ * （凭据、impersonation、token 刷新都在拦截器那一侧，与这里换的标签无关），只换一个标签；
+ * {@code WeakHashMap} 按基础 HttpClient 缓存，集群客户端换代后不会留下尾巴。
+ * 重试次数取 0 而不是"关掉某个开关"：{@code ExponentialBackoffIntervalCalculator.shouldRetry}
+ * 的判据是 {@code maxRetries < 0 || attempt < maxRetries}，0 走第二个分支即"永不重试"，
+ * <b>而 -1 是"无限重试"</b>——这一条由 {@code AgentChannelRetryTest} 用真 vertx 客户端加真本地服务器钉住
+ * （同一个 500：零重试那份收到 1 次请求，限 3 次那份收到 4 次）。超时那一路还会 {@code future.cancel(true)}：
+ * 不保证撤回已经在线路上的那一次，但它不会再排进下一轮。
+ *
  * <p><b>凭据这件事已经现场证实（本计划唯一的未知项，2026-10-08 在 orbstack 上跑的 Step 5 探针，
  * 探针 Pod 一律叫 {@code sbx-probe-*}，跑完连命名空间一起删）</b>：
  * {@code client.getHttpClient()} 建的请求<b>对任意路径都自带集群凭据</b>，不需要显式加
@@ -66,6 +96,8 @@ import java.util.concurrent.TimeoutException;
  * 那个 ServiceAccount——token 是 fabric8 在客户端层面加的，与路径无关。第一条走的是 TLS 层
  * （kubeconfig 里的客户端证书在握手里交出去，请求对象上一个头都没有，照样 200），同理与路径无关。
  * 另一侧的对照也过：{@code kubectl get --raw} 同一条路径返回同一个 200 响应体。
+ * 零重试那份派生客户端继承同一套拦截器，凭据形状与上面四条一致（Task 16 复现时记得负对照要关掉
+ * autoConfigure）。
  *
  * <p>同一个探针还把本类的四个方法在真集群上走了一遍（Pod 由 {@link PodSpecFactory} 生成、
  * 名字 {@code sbx-probe-2}）：{@code createPod} 拿到 uid、{@code waitReady} 过关、
@@ -82,32 +114,72 @@ import java.util.concurrent.TimeoutException;
  * 所以 {@link #send} 先把 proxy 路径按 {@link #absoluteUrl} 拼到 {@code client.getMasterUrl()} 上，
  * 路径形状本身仍由 {@link #proxyPath} 单独成函数、单独钉。
  *
- * <p>失败分两档（{@code deploy/sandbox/README.md} 的错误表就是这两档）：
- * {@link SandboxInstructionException} = agent 明确回了 4xx 且响应体是 agent 的形状（这条指令的问题）；
- * {@link SandboxUnavailableException} = 5xx、连不上、响应不是 JSON、API Server 自己回的 4xx
- * （Pod 不在 / 凭据不对 / RBAC 不给），以及集群客户端压根建不起来。
+ * <p>失败分两档（{@code deploy/sandbox/README.md} 的错误表就是这两档），共同父类是
+ * {@link SandboxFailureException}（调用方只想知道"沙箱出事了"时 catch 那一个就够）：
+ * <ul>
+ *   <li>{@link SandboxInstructionException} = agent 明确回了 4xx 且响应体是 agent 的形状
+ *       （这条指令的问题）。</li>
+ *   <li>{@link SandboxUnavailableException} = 5xx、连不上、超上限、Pod 侧的 K8s 调用失败，
+ *       以及 API Server 自己回的话（{@code {"kind":"Status",…}}：Pod 不在 / 凭据不对 /
+ *       RBAC 不给 {@code pods/proxy}）。
+ *       <b>2xx 也在这套校验之内</b>（{@link #post} 返回的就是校验过的对象）：200 而 body 不是 JSON 对象、
+ *       是 HTML、是数组、是 K8s 的 Status、少了这一条路径本该有的键，或者 {@code entries} 里混了非对象——
+ *       一律沙箱级，不会以 {@code JSONException}／{@code ClassCastException} 逃出这两档。
+ *       特别地，<b>200 + {@code kind:"Status"} 不算一次成功的执行</b>：那是 API Server 或中间某层
+ *       替 Pod 答的话，沿旧写法它会变成 {@code exit_code=-1} 的"成功结果"——模型看见的是
+ *       "命令跑了，没输出"，Task 13 看见的是"这个沙箱健康"，两边都被骗。</li>
+ * </ul>
+ * 每一档都带结构化的 {@link SandboxFailureException.Reason} 与 {@code httpStatus()}，
+ * 这样"RBAC 没配（403）"、"Pod 被驱逐（404）"、"连接被重置（无状态码）"三种处置方式不同的情况，
+ * 在调用方那边是判断字段而不是匹配消息字串。沙箱级的消息一律带集群与 Pod 的身份，并由
+ * {@link #sandboxFailure} 记<b>一次</b>日志：多集群是常态，不写名字运维只能挨个试
+ * （口径与 {@code ClusterPool} 的降级日志一致），而 RBAC 没配这一类的表现是"每个沙箱都起不来"，
+ * 日志里那个集群名就是唯一线索。
  */
 @Slf4j
 @Component
 public class Fabric8SandboxGateway implements SandboxGateway {
 
     /** HTTP 等待相对容器侧超时的余量：让容器先收尾，客户端再断开。 */
-    private static final long TIMEOUT_SLACK_SECONDS = 10L;
+    static final long TIMEOUT_SLACK_SECONDS = 10L;
 
     /** healthz 不通时取多少行日志进 stop_reason。 */
-    private static final int LOG_TAIL_LINES = 60;
+    static final int LOG_TAIL_LINES = 60;
 
     /** 单次 /healthz 的 HTTP 等待秒数（探针用，短一点，窗口在 {@code waitReady} 那边）。 */
-    private static final long HEALTHZ_WAIT_SECONDS = 5L;
+    static final long HEALTHZ_WAIT_SECONDS = 5L;
 
-    /** Pod ready 之后再给 agent 的运行时字段多少秒收敛窗口。 */
-    private static final long HEALTHZ_WINDOW_SECONDS = 15L;
+    /** Pod ready 之后再给 agent 的运行时字段多少秒收敛窗口（墙上时间，按截止时刻轮询）。 */
+    static final long HEALTHZ_WINDOW_SECONDS = 15L;
+
+    /** 收敛窗口内两次 /healthz 之间的间隔。 */
+    private static final long HEALTHZ_POLL_INTERVAL_MS = 1_000L;
 
     /** 文件三次的 HTTP 等待秒数（容器侧没有对应的超时，纯粹是本侧的兜底）。 */
-    private static final long FILE_WAIT_SECONDS = 30L;
+    static final long FILE_WAIT_SECONDS = 30L;
 
     /**
-     * 请求体上限。agent 侧只保证**字段值** ≤ 64 KiB，且 {@code /files/write} 的入参根本没有上限
+     * 容器侧超时的下限。0 或负数<b>不许</b>原样传下去：{@code agent.py} 把 {@code <=0} 读成"没说"
+     * 并补 60，而本侧 HTTP 等待是 {@code timeout + 10}，于是传 0 就成了"容器跑 60 秒、客户端只等 10 秒"
+     * ——正是这一层最不该出现的倒挂（容器里还在跑、客户端先断开，下一次执行撞上还没结束的进程）。
+     * 夹过之后两个数字都由同一个值推出来。
+     */
+    static final long MIN_EXEC_TIMEOUT_SECONDS = 1L;
+
+    /**
+     * 容器侧超时的上限，就是 {@code agent.py} 的 {@code MAX_TIMEOUT}：更大的数容器不会照做，
+     * 本侧等待还会跟着溢出（{@code Long.MAX_VALUE + 10} 直接翻成负数）。
+     */
+    static final long MAX_EXEC_TIMEOUT_SECONDS = 600L;
+
+    /**
+     * 执行通道的重试次数。0 = 永不重试（{@code ExponentialBackoffIntervalCalculator.shouldRetry}
+     * 走 {@code attempt < 0} 那一支）；<b>不要</b>顺手改成 -1，那是"无限重试"。
+     */
+    static final int AGENT_HTTP_RETRY_LIMIT = 0;
+
+    /**
+     * 请求体上限。agent 侧只保证<b>字段值</b> ≤ 64 KiB，且 {@code /files/write} 的入参根本没有上限
      * （README 把"再限一层"划给本任务）：一次 100 MiB 的写入挤爆的是 Pod 的 2 Gi 临时存储，
      * 而模型一次工具调用本来也产不出那么多文本。超了就地拒绝——不占线路也不进 Pod。
      */
@@ -117,6 +189,11 @@ public class Fabric8SandboxGateway implements SandboxGateway {
      * 响应体上限。按 README 的口径，两个 64 KiB 字段被 {@code ensure_ascii} 顶到约两倍也只有 ~256 KiB，
      * 再大就说明镜像里的截断口径和这份代码不是同一版本（旧镜像按码点截过：实测 393 KiB），
      * 那属于"沙箱不是我以为的那个沙箱"，按沙箱级失败处理而不是悄悄吃掉。
+     *
+     * <p>它是<b>探测器不是限流器</b>：{@code sendAsync(request, String.class)} 已经把整个响应体
+     * 缓冲成 String 才轮到这一层数字节。所以"先按 Content-Length 拦一道"那种改法并不省内存
+     * （真要在物化之前拦得换 {@code InputStream} 分支，那是另一件事），只是把同一句结论说得更早，
+     * 因此不加。
      */
     private static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
@@ -126,12 +203,25 @@ public class Fabric8SandboxGateway implements SandboxGateway {
     /** 老镜像没有 {@code code} 字段时的退路：按 detail 字串认。 */
     private static final String BUSY_DETAIL = "sandbox busy";
 
+    /** K8s 状态对象那个 {@code kind}：认它就能把"API Server 答的"和"agent 答的"分开。 */
+    private static final String STATUS_KIND = "Status";
+
     private final ClusterClient clients;
 
     private final SandboxProperties properties;
 
     /** ready 之后的运行时收敛窗口；三参构造是给测试留的口子，生产用默认值。 */
     private final long healthzWindowSeconds;
+
+    /**
+     * 零重试的执行通道，按基础 HttpClient 缓存。
+     *
+     * <p>弱键：{@code K8sClientFactory} 按 {@code conn_code + update_time} 换客户端并关掉旧的，
+     * 用强引用键就等于这里再留一份旧客户端的尾巴。派生客户端与父客户端共享连接池和 closed 标志，
+     * 本类不 close 它（父客户端关掉时它一起关掉）。
+     */
+    private final Map<HttpClient, HttpClient> agentChannels =
+        Collections.synchronizedMap(new WeakHashMap<>());
 
     /**
      * 唯一的 Spring 入口。
@@ -153,9 +243,9 @@ public class Fabric8SandboxGateway implements SandboxGateway {
     /**
      * 测试构造。
      *
-     * @param clients             集群到客户端的口子
-     * @param properties          端口与截断上限
-     * @param healthzWindowSeconds ready 之后等运行时字段出现的窗口（生产别传小的）
+     * @param clients              集群到客户端的口子
+     * @param properties           端口与截断上限
+     * @param healthzWindowSeconds ready 之后等运行时字段出现的窗口，<b>墙上秒数</b>（生产别传小的）
      */
     Fabric8SandboxGateway(ClusterClient clients, SandboxProperties properties, long healthzWindowSeconds) {
         this.clients = clients;
@@ -173,9 +263,12 @@ public class Fabric8SandboxGateway implements SandboxGateway {
     public SandboxHandle createPod(K8sCluster cluster, Sandbox sandbox) {
         KubernetesClient client = clientOf(cluster);
         Pod pod = PodSpecFactory.devPod(sandbox, properties);
-        Pod created = client.pods().inNamespace(sandbox.getNamespace()).resource(pod).create();
+        String namespace = sandbox.getNamespace();
+        String podName = sandbox.getPodName();
+        Pod created = podCall(cluster, namespace, podName, "创建 Pod",
+            () -> client.pods().inNamespace(namespace).resource(pod).create());
         String uid = created.getMetadata() == null ? "" : created.getMetadata().getUid();
-        return new SandboxHandle(sandbox.getNamespace(), sandbox.getPodName(), uid == null ? "" : uid);
+        return new SandboxHandle(namespace, podName, uid == null ? "" : uid);
     }
 
     @Override
@@ -186,28 +279,42 @@ public class Fabric8SandboxGateway implements SandboxGateway {
                 .waitUntilReady(timeoutSeconds, TimeUnit.SECONDS);
         }
         catch (RuntimeException ex) {
-            throw new SandboxUnavailableException("Pod " + handle.podName() + " 未在 " + timeoutSeconds
-                + " 秒内就绪：" + ex.getMessage() + "；日志尾部=" + tailQuiet(client, handle, LOG_TAIL_LINES), ex);
+            throw sandboxFailure(cluster, handle, null, readyFailureReason(ex), httpStatusOf(ex),
+                "等待就绪失败（上限 " + timeoutSeconds + " 秒）：" + describe(ex)
+                    + "；日志尾部=" + tailQuiet(client, handle, LOG_TAIL_LINES), ex);
         }
         // ready 只代表探针/容器状态过关，而 /healthz 的 ok 只代表"进程能答话"。
         // 档位承诺的两个运行时（python/node）看得见才算真就绪：否则 Task 13 会在一 Node 不在 PATH 的
         // 容器里装包，失败原因要到那时才冒出来（README 的 /healthz 一节就是这个意思）。
+        //
+        // 这个循环按截止时刻走，不按轮数：每轮的 /healthz 自己带 HEALTHZ_WAIT_SECONDS 秒 HTTP 等待，
+        // 按轮数计窗口时最坏是 轮数 × (5 + 1) 秒而不是窗口那 15 秒（复核实测的就是这条最坏路径），
+        // 而 SandboxGateway 把 timeoutSeconds 就叫"等待上限"——Task 13 的 STARTING 预算照那个词算。
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(healthzWindowSeconds);
         String problem = "还没问过";
-        for (long waited = 0; waited < healthzWindowSeconds; waited += 1) {
+        while (true) {
             problem = healthzProblem(client, handle);
             if (problem == null) {
                 return;
             }
+            long remainingNanos = deadline - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                break;
+            }
             try {
-                Thread.sleep(1000L);
+                TimeUnit.MILLISECONDS.sleep(Math.min(HEALTHZ_POLL_INTERVAL_MS,
+                    Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos))));
             }
             catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
+                problem = problem + "（等待被中断）";
                 break;
             }
         }
-        throw new SandboxUnavailableException("Pod " + handle.podName() + " ready 但 /healthz 不达标（"
-            + problem + "）；日志尾部=" + tailQuiet(client, handle, LOG_TAIL_LINES));
+        throw sandboxFailure(cluster, handle, "/healthz", SandboxFailureException.Reason.HEALTHZ_NOT_READY,
+            SandboxFailureException.NO_HTTP_STATUS,
+            "Pod ready 但 /healthz 不达标（" + problem + "，" + healthzWindowSeconds + " 秒的窗口已用完）；日志尾部="
+                + tailQuiet(client, handle, LOG_TAIL_LINES), null);
     }
 
     /**
@@ -243,18 +350,27 @@ public class Fabric8SandboxGateway implements SandboxGateway {
             return null;
         }
         catch (IOException | RuntimeException ex) {
-            return ex.getClass().getSimpleName() + ": " + ex.getMessage();
+            // 这里只回原因，不抛也不记日志：一个窗口里要问十几轮，每轮一条 warn 会把日志冲满，
+            // 真正要记的那一次由 waitReady 的出口统一做。
+            return describe(ex);
         }
     }
 
     @Override
     public void deletePod(K8sCluster cluster, SandboxHandle handle) {
-        clientOf(cluster).pods().inNamespace(handle.namespace()).withName(handle.podName()).delete();
+        KubernetesClient client = clientOf(cluster);
+        // 幂等只针对"Pod 本来就不在"（fabric8 的 delete() 对 404 不抛）。RBAC、连接层的问题不许
+        // 顺手被这一句吃掉：回收器（Task 14）要能分清"已上报删除"和"没删成"，否则配额被无限期占着。
+        podRun(cluster, handle.namespace(), handle.podName(), "删除 Pod", () ->
+            client.pods().inNamespace(handle.namespace()).withName(handle.podName()).delete());
     }
 
     @Override
     public boolean podGone(K8sCluster cluster, SandboxHandle handle) {
-        return clientOf(cluster).pods().inNamespace(handle.namespace()).withName(handle.podName()).get() == null;
+        KubernetesClient client = clientOf(cluster);
+        Pod found = podCall(cluster, handle.namespace(), handle.podName(), "查询 Pod 是否还在", () ->
+            client.pods().inNamespace(handle.namespace()).withName(handle.podName()).get());
+        return found == null;
     }
 
     @Override
@@ -273,22 +389,26 @@ public class Fabric8SandboxGateway implements SandboxGateway {
     private String tailQuiet(KubernetesClient client, SandboxHandle handle, int lines) {
         int tail = lines > 0 ? lines : LOG_TAIL_LINES;
         try {
-            String log = client.pods().inNamespace(handle.namespace()).withName(handle.podName())
+            String text = client.pods().inNamespace(handle.namespace()).withName(handle.podName())
                 .tailingLines(tail).getLog();
-            return log == null ? "" : StrUtil.maxLength(log.replace('\n', ' '), 400);
+            return text == null ? "" : StrUtil.maxLength(text.replace('\n', ' '), 400);
         }
         catch (RuntimeException ex) {
-            return "（取日志失败：" + ex.getMessage() + "）";
+            return "（取日志失败：" + describe(ex) + "）";
         }
     }
 
     @Override
     public ExecResult exec(K8sCluster cluster, SandboxHandle handle, String command, long timeoutSeconds) {
+        // 夹到 [1, 容器侧 MAX_TIMEOUT]，本侧等待与写进入参的那个数都从夹好后的值推出来。
+        long containerSeconds = clampExecTimeout(timeoutSeconds);
         JSONObject body = new JSONObject();
         body.set("command", command);
-        body.set("timeout_seconds", timeoutSeconds);
-        String response = post(cluster, handle, "/exec", body.toString(), timeoutSeconds + TIMEOUT_SLACK_SECONDS);
-        JSONObject json = JSONUtil.parseObj(response);
+        body.set("timeout_seconds", containerSeconds);
+        String agentPath = "/exec";
+        JSONObject json = requireKey(cluster, handle, agentPath,
+            post(cluster, handle, agentPath, body.toString(), containerSeconds + TIMEOUT_SLACK_SECONDS),
+            "exit_code");
         // 网关自己再限一层：agent 的 64 KiB 是字段值上限，线路上的字节数还要被 ensure_ascii 顶大一截
         Clip stdout = clipBytes(json.getStr("stdout", ""), properties.getStdoutLimitBytes());
         Clip stderr = clipBytes(json.getStr("stderr", ""), properties.getStdoutLimitBytes());
@@ -297,11 +417,14 @@ public class Fabric8SandboxGateway implements SandboxGateway {
     }
 
     @Override
-    public String readFile(K8sCluster cluster, SandboxHandle handle, String path) {
+    public FileContent readFile(K8sCluster cluster, SandboxHandle handle, String path) {
         JSONObject body = new JSONObject();
         body.set("path", path);
-        return JSONUtil.parseObj(post(cluster, handle, "/files/read", body.toString(), FILE_WAIT_SECONDS))
-            .getStr("content", "");
+        String agentPath = "/files/read";
+        // truncated 必须带出去：README 把它定为"这段是不是全文"的唯一权威，容器侧读到 64 KiB 就截。
+        JSONObject json = requireKey(cluster, handle, agentPath,
+            post(cluster, handle, agentPath, body.toString(), FILE_WAIT_SECONDS), "content");
+        return new FileContent(json.getStr("content", ""), json.getBool("truncated", false));
     }
 
     @Override
@@ -313,40 +436,73 @@ public class Fabric8SandboxGateway implements SandboxGateway {
     }
 
     @Override
-    public List<SandboxFileEntry> listFiles(K8sCluster cluster, SandboxHandle handle, String path) {
+    public FileListing listFiles(K8sCluster cluster, SandboxHandle handle, String path) {
         JSONObject body = new JSONObject();
         body.set("path", path == null || path.isBlank() ? "." : path);
-        JSONArray entries = JSONUtil
-            .parseObj(post(cluster, handle, "/files/list", body.toString(), FILE_WAIT_SECONDS))
-            .getJSONArray("entries");
+        String agentPath = "/files/list";
+        JSONObject json = requireKey(cluster, handle, agentPath,
+            post(cluster, handle, agentPath, body.toString(), FILE_WAIT_SECONDS), "entries");
+        JSONArray entries = json.getJSONArray("entries");
         List<SandboxFileEntry> result = new ArrayList<>();
-        if (entries == null) {
-            return result;
+        if (entries != null) {
+            for (Object item : entries) {
+                result.add(toEntry(cluster, handle, agentPath, item));
+            }
         }
-        for (Object item : entries) {
-            JSONObject entry = (JSONObject) item;
-            result.add(new SandboxFileEntry(entry.getStr("name"), entry.getBool("dir", false),
-                entry.getLong("size", 0L)));
+        // 容器侧 ENTRY_LIMIT=2000，超了只给前 2000 条并把这一位置成 true：少了这一位，
+        // 调用方会把"看上去就这些"当成"目录里就这些"。
+        return new FileListing(result, json.getBool("truncated", false));
+    }
+
+    /**
+     * 一条目录项。cast 包在档位之内：agent 的形状里 {@code entries} 全是对象，混进字符串/数组
+     * 说明容器侧不是这份代码认的那个 agent（版本失配或中间有人代答），那是沙箱级，
+     * 不该以 {@code ClassCastException} 逃出两档契约。
+     *
+     * @param cluster   集群
+     * @param handle    Pod
+     * @param agentPath 哪条路径
+     * @param item      数组里的一项
+     * @return 条目
+     */
+    private SandboxFileEntry toEntry(K8sCluster cluster, SandboxHandle handle, String agentPath, Object item) {
+        if (!(item instanceof JSONObject entry)) {
+            throw sandboxFailure(cluster, handle, agentPath, SandboxFailureException.Reason.BAD_ENVELOPE, 200,
+                "entries 里有一条不是对象：" + summary(String.valueOf(item)), null);
         }
-        return result;
+        long size;
+        try {
+            size = entry.getLong("size", 0L);
+        }
+        catch (NumberFormatException | NullPointerException ex) {
+            throw sandboxFailure(cluster, handle, agentPath, SandboxFailureException.Reason.BAD_ENVELOPE, 200,
+                "size 不是数字：" + summary(String.valueOf(entry.get("size"))), ex);
+        }
+        return new SandboxFileEntry(entry.getStr("name"), entry.getBool("dir", false), size);
     }
 
     /**
      * POST 到 pod proxy，按容器侧的分档规则把结果分成两档（README 的错误表）。
+     *
+     * <p>返回的是<b>已经校验过</b>的 JSON 对象：2xx 那一支也在本方法负责的范围里，调用方不必再解一次，
+     * 也不会出现"200 但 body 是 HTML/数组/K8s Status"解出 {@code JSONException} 逃出档位这种事
+     * （复核的 Important 2 就是这条）。
      *
      * @param cluster     集群
      * @param handle      Pod
      * @param agentPath   agent 侧路径，如 /exec
      * @param json        请求体
      * @param waitSeconds HTTP 层等待秒数，必须大于容器侧超时
-     * @return 响应体
+     * @return 校验过的响应体（agent 形状的对象）
      * @throws SandboxInstructionException 4xx 且响应体是 agent 的形状（这条指令的问题）
-     * @throws SandboxUnavailableException  其余一切非 2xx、连不上、超上限（这个沙箱的问题）
+     * @throws SandboxUnavailableException  其余一切非 2xx、2xx 但形状不对、连不上、超上限（这个沙箱的问题）
      */
-    private String post(K8sCluster cluster, SandboxHandle handle, String agentPath, String json, long waitSeconds) {
+    private JSONObject post(K8sCluster cluster, SandboxHandle handle, String agentPath, String json,
+                            long waitSeconds) {
         KubernetesClient client = clientOf(cluster);
         int requestBytes = utf8Bytes(json);
         if (requestBytes > MAX_REQUEST_BODY_BYTES) {
+            // 工具级：大到还没出网关就被拦下，那一趟请求根本没发到容器。
             throw new SandboxInstructionException(413, agentPath,
                 "入参 " + requestBytes + " 字节，超过网关上限 " + MAX_REQUEST_BODY_BYTES + " 字节：分成多次写",
                 false);
@@ -355,29 +511,107 @@ public class Fabric8SandboxGateway implements SandboxGateway {
         try {
             response = send(client, proxyPath(handle, agentPath), "POST", json, waitSeconds);
         }
+        catch (SandboxFailureException alreadyTiered) {
+            throw alreadyTiered;   // 连 masterUrl/执行通道都拿不到那种已经是沙箱级了，不许二次包装成 TRANSPORT_FAILURE
+        }
         catch (IOException | RuntimeException ex) {
             // 连不上、读超时、客户端已关——README 把"没有 HTTP 语义"那一档划给沙箱级
-            throw new SandboxUnavailableException("访问沙箱执行面失败（" + agentPath + "，Pod "
-                + handle.podName() + "）：" + ex, ex);
+            throw sandboxFailure(cluster, handle, agentPath,
+                SandboxFailureException.Reason.TRANSPORT_FAILURE, SandboxFailureException.NO_HTTP_STATUS,
+                "访问沙箱执行面失败：" + describe(ex), ex);
         }
         int code = response == null ? -1 : response.code();
         String body = response == null ? null : response.body();
         if (response != null && HttpResponse.isSuccessful(code)) {
-            return withinResponseCap(agentPath, body == null ? "{}" : body);
+            String text = body == null ? "{}" : body;
+            return agentEnvelope(cluster, handle, agentPath,
+                withinResponseCap(cluster, handle, agentPath, text));
         }
         if (code >= 400 && code < 500 && isAgentShaped(body)) {
             throw instructionFailure(agentPath, code, body);
         }
-        throw new SandboxUnavailableException("沙箱执行面返回 " + code + "（" + agentPath + "，Pod "
-            + handle.podName() + "）：" + summary(body));
+        // 非 2xx 的归属：kind:"Status" 是 API Server 替 Pod 答的话（RBAC 403 / Pod 不在 404），
+        // 其余是 agent 自己的 5xx（缺二进制、磁盘故障）。两类的人不一样，档位都是沙箱级。
+        throw sandboxFailure(cluster, handle, agentPath,
+            isK8sStatus(body) ? SandboxFailureException.Reason.API_SERVER_STATUS
+                : SandboxFailureException.Reason.HTTP_ERROR, code,
+            "沙箱执行面返回 " + code + "：" + summary(body), null);
+    }
+
+    /**
+     * 2xx 的响应体是不是 agent 的形状（{@link #post} 成功分支的内部一步）。
+     *
+     * <p>三种"看起来成功"的假象在这里挡掉：不是 JSON 对象（HTML 错误页、纯数组）、
+     * 是 K8s 的 {@code Status}（API Server 或中间层替 Pod 答的话），以及——由
+     * {@link #requireKey} 那一步——少了这一条路径本该有的键（{@code exit_code}/{@code content}/
+     * {@code entries}）。最后一种在旧写法里长成"一次没有输出的成功执行"，是最难查的。
+     *
+     * @param cluster   集群
+     * @param handle    Pod
+     * @param agentPath 哪条路径
+     * @param body      已经过上限检查的响应体
+     * @return 解析好的 JSON 对象
+     */
+    private JSONObject agentEnvelope(K8sCluster cluster, SandboxHandle handle, String agentPath, String body) {
+        if (!JSONUtil.isTypeJSONObject(body)) {
+            throw badEnvelope(cluster, handle, agentPath,
+                "响应体不是 JSON 对象（镜像里的 agent 与这份代码不是同一版本？或中间有人代答）：" + summary(body),
+                null);
+        }
+        JSONObject json;
+        try {
+            json = JSONUtil.parseObj(body);
+        }
+        catch (RuntimeException ex) {
+            throw badEnvelope(cluster, handle, agentPath, "响应体解不开：" + describe(ex), ex);
+        }
+        if (STATUS_KIND.equals(json.getStr("kind"))) {
+            throw sandboxFailure(cluster, handle, agentPath, SandboxFailureException.Reason.API_SERVER_STATUS, 200,
+                "2xx 但响应体是 K8s 的 Status——那不是 agent 答的话（"
+                    + json.getStr("reason", "无 reason") + "：" + json.getStr("message", "无 message")
+                    + "），不算一次成功执行", null);
+        }
+        return json;
+    }
+
+    /**
+     * 这一条路径该有的键在不在。
+     *
+     * @param cluster   集群
+     * @param handle    Pod
+     * @param agentPath 哪条路径
+     * @param json      已校验形状的对象
+     * @param key       必须存在的键
+     * @return 原样返回 json
+     */
+    private JSONObject requireKey(K8sCluster cluster, SandboxHandle handle, String agentPath, JSONObject json,
+                                  String key) {
+        if (!json.containsKey(key)) {
+            throw badEnvelope(cluster, handle, agentPath,
+                "2xx 的响应体里没有 " + key + "，不能当成一次成功的结果：" + summary(json.toString()), null);
+        }
+        return json;
+    }
+
+    /**
+     * @param cluster   集群
+     * @param handle    Pod
+     * @param agentPath 哪条路径
+     * @param detail    这一档自己的那句话
+     * @param cause     底层原因，可为 null
+     * @return 形状不对那一档的异常
+     */
+    private SandboxUnavailableException badEnvelope(K8sCluster cluster, SandboxHandle handle, String agentPath,
+                                                    String detail, Throwable cause) {
+        return sandboxFailure(cluster, handle, agentPath, SandboxFailureException.Reason.BAD_ENVELOPE, 200,
+            detail, cause);
     }
 
     /**
      * 取该集群的客户端。
      *
      * <p>{@code K8sClientFactory.clientFor} 按约定会抛（缺 update_time / 地址漂移 / 解不开密文）。
-     * 那些都是"这个集群现在不能用"，不是"这条指令写错了"，所以落沙箱级；消息必须带集群名——
-     * 多集群是常态，不写名字运维只能挨个试（口径与 {@code ClusterPool} 的降级日志一致）。
+     * 那些都是"这个集群现在不能用"，不是"这条指令写错了"，所以落沙箱级，消息按同一口径带集群名。
      *
      * @param cluster 集群行
      * @return 共享客户端（不要 close）
@@ -387,11 +621,147 @@ public class Fabric8SandboxGateway implements SandboxGateway {
             return clients.of(cluster);
         }
         catch (RuntimeException ex) {
-            String connCode = cluster == null ? "未知" : String.valueOf(cluster.getConnCode());
-            log.warn("建不起集群 {} 的沙箱客户端：{}", connCode, ex.toString(), ex);
-            throw new SandboxUnavailableException("集群 " + connCode + " 的客户端建不起来（沙箱级失败，"
-                + "不是这条指令的问题）：" + ex, ex);
+            throw sandboxFailure(cluster, null, null, SandboxFailureException.Reason.CLIENT_UNAVAILABLE,
+                SandboxFailureException.NO_HTTP_STATUS,
+                "集群客户端建不起来（不是这条指令的问题）：" + describe(ex), ex);
         }
+    }
+
+    /**
+     * Pod 侧的 K8s API 调用（有返回值那一类）包进档位。
+     *
+     * <p>不包的话 {@code KubernetesClientException} 会裸逃进 Task 13 的 {@code finally} 与
+     * Task 14 的回收循环——那两处 catch 的是沙箱失败，裸逃等于"这一整轮扫描中断"。
+     *
+     * @param cluster   集群
+     * @param namespace 命名空间（只为拼消息，不参与调用）
+     * @param podName   Pod 名（同上）
+     * @param what      在做什么（进消息用）
+     * @param call      真正的 DSL 调用
+     * @return 调用结果
+     */
+    private <T> T podCall(K8sCluster cluster, String namespace, String podName, String what, Supplier<T> call) {
+        try {
+            return call.get();
+        }
+        catch (SandboxFailureException alreadyTiered) {
+            throw alreadyTiered;   // 已经在两档之内，不许二次包装
+        }
+        catch (RuntimeException ex) {
+            throw sandboxFailure(cluster, namespace, podName, null,
+                SandboxFailureException.Reason.POD_API_FAILURE, httpStatusOf(ex),
+                what + " 失败：" + describe(ex), ex);
+        }
+    }
+
+    /**
+     * {@link #podCall} 的无返回值版本。
+     *
+     * @param cluster   集群
+     * @param namespace 命名空间
+     * @param podName   Pod 名
+     * @param what      在做什么
+     * @param call      真正的 DSL 调用
+     */
+    private void podRun(K8sCluster cluster, String namespace, String podName, String what, Runnable call) {
+        podCall(cluster, namespace, podName, what, () -> {
+            call.run();
+            return null;
+        });
+    }
+
+    /**
+     * 沙箱级失败的唯一出口：消息一律带集群与 Pod 的身份，并在这里记<b>一次</b>日志。
+     *
+     * @param cluster    集群（取 connCode）
+     * @param handle     Pod，可为 null（集群客户端那一档还没有 Pod 身份）
+     * @param agentPath  agent 路径，Pod 生命周期那几条是 null
+     * @param reason     结构化原因
+     * @param httpStatus 已知状态码，没有传 {@link SandboxFailureException#NO_HTTP_STATUS}
+     * @param detail     这一档自己的那句话
+     * @param cause      底层原因，可为 null
+     * @return 要抛出去的异常（写成返回值是为了 {@code throw sandboxFailure(...)} 这种用法读起来顺）
+     */
+    private SandboxUnavailableException sandboxFailure(K8sCluster cluster, SandboxHandle handle, String agentPath,
+                                                       SandboxFailureException.Reason reason, int httpStatus,
+                                                       String detail, Throwable cause) {
+        return sandboxFailure(cluster, handle == null ? null : handle.namespace(),
+            handle == null ? null : handle.podName(), agentPath, reason, httpStatus, detail, cause);
+    }
+
+    /**
+     * {@link #sandboxFailure} 那一条的字符串形态：Pod 生命周期与集群客户端那几条手上只有名字，没有 handle。
+     *
+     * @param cluster    集群
+     * @param namespace  命名空间，可为 null
+     * @param podName    Pod 名，可为 null
+     * @param agentPath  agent 路径，可为 null
+     * @param reason     结构化原因
+     * @param httpStatus 已知状态码
+     * @param detail     这一档自己的那句话
+     * @param cause      底层原因，可为 null
+     * @return 要抛出去的异常
+     */
+    private SandboxUnavailableException sandboxFailure(K8sCluster cluster, String namespace, String podName,
+                                                       String agentPath, SandboxFailureException.Reason reason,
+                                                       int httpStatus, String detail, Throwable cause) {
+        String message = "沙箱故障（" + where(cluster, namespace, podName)
+            + (agentPath == null ? "" : "，路径 " + agentPath)
+            + "，原因 " + reason + "）：" + detail;
+        if (cause == null) {
+            log.warn(message);
+        }
+        else {
+            log.warn(message, cause);
+        }
+        return new SandboxUnavailableException(reason, agentPath, httpStatus, message, cause);
+    }
+
+    /**
+     * @param cluster   集群行
+     * @param namespace 命名空间
+     * @param podName   Pod 名
+     * @return 每条沙箱级消息开头那个身份串；集群名在最前，多集群时不必挨个试
+     */
+    private static String where(K8sCluster cluster, String namespace, String podName) {
+        String connCode = cluster == null ? "未知" : String.valueOf(cluster.getConnCode());
+        if (podName == null || podName.isBlank()) {
+            return "集群 " + connCode;
+        }
+        return "集群 " + connCode + "，Pod " + StrUtil.blankToDefault(namespace, "未知") + "/" + podName;
+    }
+
+    /**
+     * 等就绪那次调用到底该算哪一档。
+     *
+     * <p>{@code waitUntilReady} 超时和"这个 Pod 根本没权限看"在旧写法里长成同一句话。这里读的是
+     * {@link KubernetesClientException#getCode()} 那个<b>字段</b>，不是消息字串：401/403/404 是
+     * API 层面就拒了（凭据、RBAC、Pod 不存在），归 {@link SandboxFailureException.Reason#POD_API_FAILURE}
+     * 并把状态码带出去；其余（含超时用的 0/无状态码）才是"这个 Pod 起不来"。
+     *
+     * @param ex waitUntilReady 抛出来的异常
+     * @return 对应的档
+     */
+    private static SandboxFailureException.Reason readyFailureReason(RuntimeException ex) {
+        int code = httpStatusOf(ex);
+        if (code == 401 || code == 403 || code == 404) {
+            return SandboxFailureException.Reason.POD_API_FAILURE;
+        }
+        return SandboxFailureException.Reason.POD_NOT_READY;
+    }
+
+    /**
+     * @param ex 异常
+     * @return fabric8 带出来的 HTTP 状态码；没有就 {@link SandboxFailureException#NO_HTTP_STATUS}
+     */
+    private static int httpStatusOf(Throwable ex) {
+        if (ex instanceof KubernetesClientException kce) {
+            int code = kce.getCode();
+            if (code > 0) {
+                return code;
+            }
+        }
+        return SandboxFailureException.NO_HTTP_STATUS;
     }
 
     /**
@@ -433,8 +803,19 @@ public class Fabric8SandboxGateway implements SandboxGateway {
         if (body == null || body.isBlank() || !JSONUtil.isTypeJSONObject(body)) {
             return false;
         }
+        return !isK8sStatus(body);
+    }
+
+    /**
+     * @param body 响应体
+     * @return true 表示这是 K8s 那份 {@code kind:"Status"} 对象（不是 agent 答的话）
+     */
+    private static boolean isK8sStatus(String body) {
+        if (body == null || body.isBlank() || !JSONUtil.isTypeJSONObject(body)) {
+            return false;
+        }
         try {
-            return !"Status".equals(JSONUtil.parseObj(body).getStr("kind"));
+            return STATUS_KIND.equals(JSONUtil.parseObj(body).getStr("kind"));
         }
         catch (RuntimeException ex) {
             return false;
@@ -442,15 +823,18 @@ public class Fabric8SandboxGateway implements SandboxGateway {
     }
 
     /**
+     * @param cluster   集群
+     * @param handle    Pod
      * @param agentPath 哪条路径
      * @param body      响应体
      * @return 原样返回，超过 {@link #MAX_RESPONSE_BYTES} 就改抛沙箱级失败
      */
-    private String withinResponseCap(String agentPath, String body) {
+    private String withinResponseCap(K8sCluster cluster, SandboxHandle handle, String agentPath, String body) {
         int bytes = utf8Bytes(body);
         if (bytes > MAX_RESPONSE_BYTES) {
-            throw new SandboxUnavailableException("沙箱执行面在 " + agentPath + " 上返回 " + bytes
-                + " 字节，超过网关上限 " + MAX_RESPONSE_BYTES + " 字节：镜像里的截断口径与这份代码不是同一版本");
+            throw sandboxFailure(cluster, handle, agentPath, SandboxFailureException.Reason.RESPONSE_TOO_LARGE, 200,
+                "响应 " + bytes + " 字节，超过网关上限 " + MAX_RESPONSE_BYTES
+                    + " 字节：镜像里的截断口径与这份代码不是同一版本", null);
         }
         return body;
     }
@@ -483,25 +867,142 @@ public class Fabric8SandboxGateway implements SandboxGateway {
         return path.startsWith("/") ? base + path : base + "/" + path;
     }
 
+    /**
+     * 打 agent 的那条通道：零重试的派生客户端（见类 Javadoc 的"执行通道一次就是只有一次"）。
+     *
+     * @param client 集群客户端
+     * @return 零重试的执行通道
+     */
+    private HttpClient agentChannel(KubernetesClient client) {
+        HttpClient base;
+        try {
+            base = client.getHttpClient();
+        }
+        catch (RuntimeException ex) {
+            throw new SandboxUnavailableException(SandboxFailureException.Reason.CLIENT_UNAVAILABLE,
+                "客户端没有 HttpClient，执行通道无处可发", ex);
+        }
+        if (base == null) {
+            throw new SandboxUnavailableException(SandboxFailureException.Reason.CLIENT_UNAVAILABLE,
+                "客户端的 HttpClient 是 null，执行通道无处可发");
+        }
+        HttpClient cached = agentChannels.get(base);
+        if (cached != null) {
+            return cached;
+        }
+        HttpClient derived;
+        try {
+            derived = base.newBuilder().tag(agentChannelRetryConfig(client)).build();
+        }
+        catch (RuntimeException ex) {
+            // 拿不出零重试的通道就宁可不发：用会重发的通道打 /exec 等于把模型写的命令重跑最多 11 次
+            throw new SandboxUnavailableException(SandboxFailureException.Reason.CLIENT_UNAVAILABLE,
+                "派生不出零重试的执行通道：" + describe(ex), ex);
+        }
+        if (derived == null) {
+            throw new SandboxUnavailableException(SandboxFailureException.Reason.CLIENT_UNAVAILABLE,
+                "派生不出零重试的执行通道：newBuilder().build() 返回 null");
+        }
+        agentChannels.put(base, derived);
+        return derived;
+    }
+
+    /**
+     * 执行通道要的 {@link RequestConfig} 标签：只改重试次数，其余字段沿用该集群客户端的配置
+     * （impersonation、requestTimeout 那些都在这份对象里，整个覆盖成默认值就是悄悄改语义）。
+     *
+     * @param client 集群客户端
+     * @return 重试次数为 {@link #AGENT_HTTP_RETRY_LIMIT} 的标签
+     */
+    static RequestConfig agentChannelRetryConfig(KubernetesClient client) {
+        RequestConfig inherited = null;
+        try {
+            Config config = client == null ? null : client.getConfiguration();
+            inherited = config == null ? null : config.getRequestConfig();
+        }
+        catch (RuntimeException ex) {
+            // 测试里给的是 mock，拿不到 Config：从 fabric8 自己的默认值起步就够了
+            inherited = null;
+        }
+        RequestConfigBuilder builder = inherited == null
+            ? new RequestConfigBuilder()
+            : new RequestConfigBuilder(inherited);
+        return builder.withRequestRetryBackoffLimit(AGENT_HTTP_RETRY_LIMIT).build();
+    }
+
+    /**
+     * 容器侧超时的合法区间。夹完再算本侧等待，两个数字永远同向。
+     *
+     * @param timeoutSeconds 调用方给的秒数
+     * @return 夹到 [{@link #MIN_EXEC_TIMEOUT_SECONDS}, {@link #MAX_EXEC_TIMEOUT_SECONDS}] 的值
+     */
+    static long clampExecTimeout(long timeoutSeconds) {
+        if (timeoutSeconds < MIN_EXEC_TIMEOUT_SECONDS) {
+            return MIN_EXEC_TIMEOUT_SECONDS;
+        }
+        return Math.min(timeoutSeconds, MAX_EXEC_TIMEOUT_SECONDS);
+    }
+
+    /**
+     * 发一次请求。<b>只发一次</b>：重试已由 {@link #agentChannel} 掐掉，本方法也不自己补第二次。
+     *
+     * @param client      集群客户端
+     * @param path        proxy 路径
+     * @param method      GET 或 POST
+     * @param body        POST 的请求体，GET 传 null
+     * @param waitSeconds HTTP 层等待秒数
+     * @return 响应
+     * @throws IOException 连不上、读超时、被中断。消息<b>永远非 null</b>：旧写法把
+     *                     {@code TimeoutException.getMessage()}（就是 null）直接当消息用，
+     *                     失败消息于是长成"…：java.io.IOException"，什么也没说；
+     *                     现在明写"读超时 N 秒"
+     */
     private HttpResponse<String> send(KubernetesClient client, String path, String method, String body,
                                       long waitSeconds) throws IOException {
         String url = absoluteUrl(masterUrl(client), path);
-        HttpRequest.Builder builder = client.getHttpClient().newHttpRequestBuilder()
+        HttpClient channel = agentChannel(client);
+        HttpRequest.Builder builder = channel.newHttpRequestBuilder()
             .uri(url)
             .timeout(waitSeconds, TimeUnit.SECONDS);
         if ("POST".equals(method)) {
             builder.post("application/json", body);
         }
         HttpRequest request = builder.build();
+        return await(channel.sendAsync(request, String.class), waitSeconds, method, path);
+    }
+
+    /**
+     * 等那一次请求，超时就把 future 取消掉。
+     *
+     * <p>单独成函数有两个理由：一是 {@link #send} 那一段读起来只剩"拼装并发送"，等与取消归在这一处；
+     * 二是"超时后必须 cancel"这条断言用 0 秒等待就能测，不必在测试里真等 5 秒。
+     * {@code cancel(true)} 不保证撤回已经在线路上的那一次请求，但它保证不会再排进下一轮——
+     * 我们已经宣布这个沙箱不干了，后台还在往同一个容器里发东西是不可接受的。
+     *
+     * @param future      已经在飞的那一次请求
+     * @param waitSeconds 本侧等待秒数
+     * @param method      GET 或 POST（只为把消息说清楚）
+     * @param path        打的是哪条路径（同上）
+     * @return 响应
+     * @throws IOException 超时、被中断、或传输自己失败；消息永远非 null
+     */
+    static HttpResponse<String> await(CompletableFuture<HttpResponse<String>> future, long waitSeconds,
+                                      String method, String path) throws IOException {
         try {
-            return client.getHttpClient().sendAsync(request, String.class).get(waitSeconds, TimeUnit.SECONDS);
+            return future.get(waitSeconds, TimeUnit.SECONDS);
         }
         catch (InterruptedException ex) {
+            future.cancel(true);
             Thread.currentThread().interrupt();
-            throw new IOException("等待被中断", ex);
+            throw new IOException(method + " " + path + " 的等待被中断", ex);
         }
-        catch (ExecutionException | TimeoutException ex) {
-            throw new IOException(ex.getMessage(), ex);
+        catch (TimeoutException ex) {
+            future.cancel(true);
+            throw new IOException(method + " " + path + " 读超时 " + waitSeconds + " 秒", ex);
+        }
+        catch (ExecutionException ex) {
+            Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+            throw new IOException(method + " " + path + " 失败：" + describe(cause), cause);
         }
     }
 
@@ -514,7 +1015,8 @@ public class Fabric8SandboxGateway implements SandboxGateway {
     private static String masterUrl(KubernetesClient client) {
         URL master = client.getMasterUrl();
         if (master == null) {
-            throw new SandboxUnavailableException("客户端没有 masterUrl，proxy 路径无处可拼");
+            throw new SandboxUnavailableException(SandboxFailureException.Reason.CLIENT_UNAVAILABLE,
+                "客户端没有 masterUrl，proxy 路径无处可拼");
         }
         return master.toString();
     }
@@ -555,5 +1057,21 @@ public class Fabric8SandboxGateway implements SandboxGateway {
 
     private static String summary(String body) {
         return body == null ? "" : StrUtil.maxLength(body.replaceAll("\\s+", " "), 300);
+    }
+
+    /**
+     * 把异常说成一句人话：<b>消息为 null 的异常（IOException 常这样）不能让失败消息跟着空掉</b>。
+     *
+     * @param ex 异常，可为 null
+     * @return "类名: 消息"，没有消息时只有类名
+     */
+    private static String describe(Throwable ex) {
+        if (ex == null) {
+            return "未知原因";
+        }
+        String message = ex.getMessage();
+        return message == null || message.isBlank()
+            ? ex.getClass().getSimpleName()
+            : ex.getClass().getSimpleName() + ": " + message;
     }
 }

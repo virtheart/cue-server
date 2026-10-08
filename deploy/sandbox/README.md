@@ -101,9 +101,37 @@ Task 12 落地后确实是两档：4xx 且响应体是这里的形状 → `Sandb
 - **线路体积由网关再限一层**（本镜像只保证**字段值** ≤ 64 KiB）：请求体 > 4 MiB 就地按工具级拒绝
   （`/files/write` 容器侧本来没有入参上限），响应体 > 8 MiB 按沙箱级拒绝（说明镜像里的截断口径
   与这份代码不是同一版本），`stdout`/`stderr` 进 `ExecResult` 前再按 `stdout-limit-bytes` 按字节切一次
-  并把 `truncated` 置上。
+  并把 `truncated` 置上。响应体那一档是**探测器不是限流器**：`sendAsync(.., String.class)` 已经把整个
+  body 缓冲成 String 才轮到数字节，所以没有再按 `Content-Length` 提前拦（要真在物化之前拦得换
+  `InputStream` 分支，那是另一件事，收益也只是把同一句结论说得更早）。
+- **执行通道零重试**：fabric8 的 HTTP 层默认会重发 429 / 5xx / 任何 IOException（默认 10 次、
+  起始 100 ms 指数退避），对 `/exec` 就是"模型写的那条命令最多跑 11 遍"。所以打 agent 的那条通道
+  是从集群客户端 `newBuilder()` 派生出来的、挂 `RequestConfig(requestRetryBackoffLimit = 0)` 标签的客户端
+  （注意 **0 才是永不重试，-1 是无限**）。派生只换标签：连接池与全部拦截器（凭据、impersonation、
+  token 刷新）都跟着父客户端走，凭据形状与上面四条实测一致。K8s 的 DSL 那一侧仍旧重试——
+  GET/watch 重发是无害的，这一层只掐执行面。超时那一路另外 `future.cancel(true)`，
+  免得我们判死沙箱之后后台还在往同一个容器里发。
+  这一条由 `AgentChannelRetryTest` 用真 vertx 客户端打真本地服务器钉住：同一个 500，
+  零重试那份收到 **1** 次请求，限 3 次那份收到 **4** 次。
+- **`truncated` 是网关对外承诺的一部分**（不只是 `/exec`）：`readFile` 返回 `(content, truncated)`、
+  `listFiles` 返回 `(entries, truncated)`，容器侧这两位在旧签名里被丢掉了，Task 15 就分不清
+  "文件就这样"和"只给到 64 KiB"、"目录就这几条"和"第 2000 条之后还有"。
+- **2xx 也要过形状校验**：`post()` 返回的是已经校验过的 JSON 对象。200 而 body 不是 JSON 对象
+  （HTML 错误页、纯数组）、是 `{"kind":"Status",…}`、少了这条路径该有的键（`exit_code`/`content`/
+  `entries`）、或 `entries` 里混了非对象，一律**沙箱级**（`BAD_ENVELOPE` / `API_SERVER_STATUS`）。
+  旧写法里最后这几种会逃成 `JSONException`／`ClassCastException`（两档都不是），最坏的一种是
+  200 配 K8s 的 Status 解成 `exit_code=-1`——看上去就是一次"跑了但没输出"的成功执行。
+- **`timeout_seconds` 由网关夹到 `[1, 600]`**：容器侧把 `<=0` 读成"没说"并补 60，而 HTTP 侧只等
+  `timeout + 10`，所以传 0 会成"容器 60 秒、客户端 10 秒"那种倒挂；超过 600 容器不照做，
+  本侧等待还会跟着溢出。夹完的两个数字都由同一个值推出来。
 - **就绪判据**：Pod ready **且** `/healthz` 的 `python` 与 `node` 两个字段都非空。
-  `ok` 只代表进程能答话，不代表档位承诺的运行时看得见。
+  `ok` 只代表进程能答话，不代表档位承诺的运行时看得见。ready 之后那段窗口按**墙上时间**轮询
+  （截止时刻），不再按轮数乘上每轮自己的 HTTP 等待——`SandboxGateway.waitReady(timeoutSeconds)`
+  承诺的就是"最长等这么多秒"，Task 13 的 STARTING 预算可以直接照它算。
+- **失败两档有共同父类** `SandboxFailureException`：只想知道"沙箱出事了"时 catch 那一个类型就够。
+  两档都带结构化的 `reason()` 与 `httpStatus()`，所以"RBAC 没配（`API_SERVER_STATUS`+403）"、
+  "Pod 被驱逐（`API_SERVER_STATUS`+404）"、"连不上（`TRANSPORT_FAILURE`，无状态码）"三种处置方式
+  不同的情况在调用方是判断字段，不用匹配消息字串。沙箱级的消息一律带集群与 Pod 的身份并记一次日志。
 
 ## 镜像构建的校验（不是运行时校验）
 
@@ -203,5 +231,7 @@ docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --sbom
 - 容器内的 uid 1000 读写**不是**安全边界——同一个容器里的任何进程都拿得到同一个 HOME、同一个
   `/workspace`。它只是为了让 pip/npm 有一个可写的家目录。
 - 真正的边界是 Pod：网络策略（只允许 API server pod-proxy / 集群内网关访问）、
-  `automountServiceAccountToken: false`、`securityContext`（runAsNonRoot、readOnlyRootFilesystem、
-  drop ALL capabilities、resources）。这些归 Task 12/13 做，本镜像不预设、也不假装它已经防住了。
+  `automountServiceAccountToken: false`、`securityContext`（runAsNonRoot、uid/gid 1000、
+  `allowPrivilegeEscalation: false`、`capabilities: drop [ALL]`、resources 含 ephemeral-storage）。
+  这几项 Task 12 已经落在 `PodSpecFactory` 上（本镜像不预设、也不假装它已经防住了；
+  `readOnlyRootFilesystem` 与网络策略仍未做——前者会让 `pip install` 直接失败，是要连工作目录设计一起定的事）。
