@@ -19,6 +19,7 @@ import io.agentscope.core.tool.Toolkit;
 import lombok.RequiredArgsConstructor;
 import org.bson.Document;
 import org.bson.types.ObjectId;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
@@ -43,6 +44,16 @@ import java.util.List;
  * <p>沙盒是执行体自己的资源，跟着本方法的 {@code finally} 走（spec §3.3"任务结束即停"）：
  * {@code TaskPoller} 只管队列记账，不该知道沙盒存在。工具面（{@code sandbox_*} 四个）
  * 每个任务一个新实例，上下文在构造里绑定，模型伪造不了归属。
+ *
+ * <p><b>整圈预算不派生，只注入</b>（Ruling 62/65 的定论）：一条"合法"轮次的墙上上界 ≈ 最多
+ * {@code MAX_TOOL_ITERS} 次 exec（每次可占满 {@code palink.sandbox.exec-timeout-seconds}，默认 60 秒）
+ * 与最多 {@code MAX_TOOL_ITERS + 1} 次模型调用——四分钟起步，而默认预算仍是 120 秒，
+ * 刻意<b>不</b>按那个上界重算。三条理由：①它是产品承诺（用户为一句回答等多久），
+ * 不该跟着沙盒的运维旋钮 {@code exec-timeout-seconds} 漂（那个键调到 600 秒，派生出的预算就是 40 分钟）；
+ * ②模型那一半没有本层持有的上界（{@code ModelRouter} 不限单次调用），"派生"出来的只会是一个
+ * 看起来精确的错数；③要放宽的口子不是改常量，而是属性 {@code palink.agent.reply-timeout-seconds}（默认 120）。
+ * 超时不是坏结局：轮询线程拿到 Reactor 的 "Timeout on blocking read"，任务落 FAILED，
+ * 沙盒在 {@code finally} 里以空串停止——这一整条由回归测试钉住（约 1 秒的截止时间跑同一组断言）。
  */
 @Service
 @RequiredArgsConstructor
@@ -51,8 +62,15 @@ public class AgentReplyService implements AgentRunner {
     /** 带给模型的历史条数：再多上下文成本线性上涨，而对话式场景最近几轮就够。 */
     private static final int HISTORY_LIMIT = 20;
 
-    /** 单次回答的等待上限，含思考时间。超了就放弃这一条回复，不重试。 */
-    private static final long REPLY_TIMEOUT_SECONDS = 120;
+    /**
+     * 单次回答的等待上限（秒），含思考时间与全部工具往返。超了就放弃这一条回复，不重试。
+     *
+     * <p>可注入（Ruling 62/65），默认值<b>仍是 120</b>：一条真踩到它的轮次多半是模型在沙盒里绕圈，
+     * 早停比让用户多等四分钟好；预算该不该重算的结论写在类注释里。字段初值只服务不经 Spring 的
+     * 直接构造（单测），与注解默认值是同一个数。
+     */
+    @Value("${palink.agent.reply-timeout-seconds:120}")
+    private long replyTimeoutSeconds = 120;
 
     /** 一轮任务里最多的工具往返次数。超了就直接收尾：模型在沙盒里绕圈时，越早停越省 token。 */
     private static final int MAX_TOOL_ITERS = 4;
@@ -86,10 +104,10 @@ public class AgentReplyService implements AgentRunner {
      * 这种散文只会把那条约定顶掉，让运维再也分不清"谁停的"。非空的那一类留给回收器：
      * 它写进这一列的叙述正是"调用方的 finally 没跑成"的证据。
      *
-     * <p>预算一条线：{@code REPLY_TIMEOUT_SECONDS} 罩住的是<b>整圈</b> ReAct（最多
+     * <p>预算一条线：{@code replyTimeoutSeconds}（默认 120 秒，可注入）罩住的是<b>整圈</b> ReAct（最多
      * {@code MAX_TOOL_ITERS} 轮推理 + 每轮最多一次 exec，每次 exec 又能占满配置超时），
      * 另外 maxIters 到顶时框架会再追加一次"总结"模型调用。真出现常常顶到 120 秒的回答，
-     * 调的是这里与沙盒超时两项，不是某一次模型调用。
+     * 调的是这里与沙盒超时两项，不是某一次模型调用；预算<b>不</b>按工具往返的上界重算（类注释）。
      *
      * @param task 已置 RUNNING 的任务行
      * @throws IllegalStateException 智能体不存在，或模型没有产出正文
@@ -135,7 +153,7 @@ public class AgentReplyService implements AgentRunner {
             Msg reply = reactAgent.call(messages, RuntimeContext.builder()
                 .sessionId(task.getConversationId())
                 .userId(String.valueOf(task.getUserId()))
-                .build()).block(Duration.ofSeconds(REPLY_TIMEOUT_SECONDS));
+                .build()).block(Duration.ofSeconds(replyTimeoutSeconds));
 
             String text = reply == null ? null : reply.getTextContent();
             if (StrUtil.isBlank(text)) {
@@ -163,5 +181,13 @@ public class AgentReplyService implements AgentRunner {
             return "[" + row.getString("type") + "] " + content;
         }
         return content;
+    }
+
+    /**
+     * 测试口子：把整圈截止时间收到秒级，用同一组断言跑"超时之后状态正确"（Ruling 65）。
+     * 全预算那条会真等两分钟，裸套件不为它付这个账；生产里调预算走属性，不走这里。
+     */
+    void replyTimeoutSeconds(long seconds) {
+        this.replyTimeoutSeconds = seconds;
     }
 }

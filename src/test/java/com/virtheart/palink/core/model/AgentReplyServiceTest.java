@@ -31,6 +31,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import reactor.core.publisher.Flux;
 
 import java.time.LocalDateTime;
@@ -68,8 +69,9 @@ import static org.mockito.Mockito.when;
  *       {@code stop_reason} 的"空串=正常停止"约定是运维读法，"任务结束"这种散文会把它顶掉。
  *       正常停止的权威信号是终态 RELEASED，不是这一列的字面。</li>
  *   <li>这一轮压根没用沙盒（纯聊天）时，释放动作不许顺手建一个再停掉（{@code currentFor} 为空就跳过）。</li>
- *   <li>整轮超时（{@code .block(REPLY_TIMEOUT_SECONDS)} 到点）之后同样是"finally 空串停 + 任务落 FAILED"
- *       （Ruling 62 的回归：故意很慢的桩模型真把 120 秒耗掉，不是模拟一个超时异常）。</li>
+ *   <li>整轮超时（{@code .block(replyTimeoutSeconds)} 到点）之后同样是"finally 空串停 + 任务落 FAILED"
+ *       （Ruling 62 的回归：故意很慢的桩模型真把截止时间耗掉，不是模拟一个超时异常；
+ *       Ruling 65 之后截止时间可注入，这条用约 1 秒的预算跑同一组断言）。</li>
  * </ol>
  *
  * <p>模型全部是脚本化的假实现（经 Mockito 的 ModelCatalog/ModelFactory 组装进 ModelRouter），
@@ -79,6 +81,18 @@ class AgentReplyServiceTest {
 
     /** 形如 ObjectId 的会话 id：run() 会拿它建 ObjectId 查历史，短串会先炸在参数上。 */
     private static final String CONVERSATION = "6712a3b4c5d6e7f8a9b0c1d2";
+
+    /**
+     * 超时回归用的整圈截止时间（秒）：1 秒走完同一条路径，裸套件不再为这条测试真等两分钟（Ruling 65）。
+     * 全预算那条不保留——同样的断言、同样的代码路径，唯一的差别只是干等 119 秒。
+     */
+    private static final long DEADLINE_SECONDS = 1L;
+
+    /**
+     * 等 worker 落结局的上限：<b>从预算派生</b>（截止时间 + 10 秒余量），不再写死一个和预算无关的数。
+     * 写死的 150_000 在预算被调小时是白等，被调大时又会先红——Ruling 65 点名的正是那个余量。
+     */
+    private static final long OUTCOME_GUARD_MILLIS = (DEADLINE_SECONDS + 10) * 1000;
 
     private MessageWriter messageWriter;
 
@@ -233,7 +247,7 @@ class AgentReplyServiceTest {
 
     /**
      * 慢过整轮预算的桩模型：第一轮照常发起一次工具调用（沙盒真的被取到、被用过，finally 才有行可停），
-     * 第二轮的响应永远产不出来——{@code .block(REPLY_TIMEOUT_SECONDS)} 到点抛
+     * 第二轮的响应永远产不出来——{@code .block(replyTimeoutSeconds)} 到点抛
      * {@code IllegalStateException("Timeout on blocking read …")}。
      *
      * <p>用 {@code Flux.never()} 而不是让 {@code stream()} 自己睡：Reactor 的 {@code block(timeout)}
@@ -323,14 +337,13 @@ class AgentReplyServiceTest {
     }
 
     /**
-     * 整轮超时之后的状态（Ruling 62 的回归）：慢模型把一圈 ReAct 拖过 120 秒，
-     * {@code .block(REPLY_TIMEOUT_SECONDS)} 在 worker 线程抛 {@code IllegalStateException}
+     * 整轮超时之后的状态（Ruling 62 的回归）：慢模型把一圈 ReAct 拖过截止时间，
+     * {@code .block(replyTimeoutSeconds)} 在 worker 线程抛 {@code IllegalStateException}
      * （Reactor 的"Timeout on blocking read"），任务照落 FAILED，沙盒照样在 {@code finally}
      * 里以空串停（M10）。
      *
-     * <p>这一条真跑满 120 秒：预算本身（要不要按 {@code MAX_TOOL_ITERS × exec 上限} 重算）
-     * 是 Task 16 的裁定，这里只把"超时之后状态正确"从读码变成断言。
-     * （Task 16：把截止时间做成可注入后，这条同样的断言能在约 1 秒内跑完——Ruling 65。）
+     * <p>截止时间按 Ruling 65 收到 {@link #DEADLINE_SECONDS} 秒：同一组断言、同一条代码路径，
+     * 裸套件不再真等两分钟；等结局的上限也从预算派生（{@link #OUTCOME_GUARD_MILLIS}）。
      */
     @Test
     void 整轮超时之后沙盒以空串停且任务落失败() {
@@ -344,15 +357,29 @@ class AgentReplyServiceTest {
         when(queue.claim()).thenReturn(task());
 
         // 真过一遍 TaskPoller（生产构造、worker 是普通线程）：poll 立即返回，结局落在队列上。
-        // 断言用 timeout(...) 等 worker 落 outcome：整轮要耗满 120 秒才到点。
-        new TaskPoller(queue, service()).poll();
+        // 截止时间走测试口子收到 1 秒（生产默认 120，调它走属性），断言一步都不省。
+        AgentReplyService service = service();
+        service.replyTimeoutSeconds(DEADLINE_SECONDS);
+        new TaskPoller(queue, service).poll();
 
         // 到点抛出的必须是"Timeout on blocking read"（Reactor block(Duration) 的措辞，实测）
         // 而不是别的失败：轮询器的 catch(RuntimeException) 把它落成 FAILED
-        verify(queue, timeout(150_000)).fail(eq(7L), contains("Timeout on blocking read"));
+        verify(queue, timeout(OUTCOME_GUARD_MILLIS)).fail(eq(7L), contains("Timeout on blocking read"));
         verify(queue, never()).succeed(7L);
         // 超时与成功、失败共用同一个 finally：沙盒停掉且 reason 是空串（M10 的第三个观测点）
         verify(lifecycle).currentFor(3L);
         verify(lifecycle).release(sandbox, "");
+    }
+
+    /**
+     * 运维那把旋钮的键与默认值钉在注解上（Ruling 35 的同类）：占位符没有 yaml 行兜底，
+     * 键名被改一个字母时只是"属性静默失效、退回默认值"，启动日志里一个字都看不见。
+     */
+    @Test
+    void 截止时间的属性键与默认值钉在注解上() throws NoSuchFieldException {
+        Value injected = AgentReplyService.class.getDeclaredField("replyTimeoutSeconds").getAnnotation(Value.class);
+
+        assertThat(injected).as("可注入的截止时间变成了常量？运维就再也调不动整轮预算了").isNotNull();
+        assertThat(injected.value()).isEqualTo("${palink.agent.reply-timeout-seconds:120}");
     }
 }
