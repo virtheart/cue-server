@@ -14,6 +14,7 @@ import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 import java.io.IOException;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -26,8 +27,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 发布侧的六条行为：同人多端都收到、跨用户隔离、死连接（IOException / 已关）摘除后不再占位、
- * 对无连接用户静默、注销单端不连坐。
+ * 发布侧的八条行为：同人多端都收到、跨用户隔离、死连接（IOException / 已关）摘除后不再占位、
+ * 对无连接用户静默、注销单端不连坐、序列化失败只记日志不外抛、事件为 null 静默返回。
  *
  * <p>用 Mockito 会话替身而不是真容器：真链路由 Task 4 的门控真跑覆盖（RANDOM_PORT）；
  * 这里钉的是"同一份 payload 广播给集合里每一条"与"任何发送失败只摘连接、不外抛"——
@@ -159,6 +160,42 @@ class WebSocketEventHubTest {
             .doesNotThrowAnyException();
 
         assertThat(hub.isOnline(USER)).isFalse();
+    }
+
+    @Test
+    void 序列化失败只记一条ERROR不外抛也不发送() throws Exception {
+        WebSocketSession session = openSession("s1");
+        hub.register(USER, session);
+
+        // 非有限 Double 会让 hutool 在 json() 里确定性抛 JSONException（内部再包成 IllegalStateException）——
+        // 这是"publish 永不外抛"里此前没有测试咬住的唯一分支
+        assertThatCode(() -> hub.publish(USER, new RealtimeEvent("x", Map.of("bad", Double.NaN))))
+            .as("序列化失败是自伤场景：抛在这里会污染调用方（MessageWriter 落库路径）")
+            .doesNotThrowAnyException();
+
+        verify(session, never()).sendMessage(any(TextMessage.class));
+        assertThat(logs.list)
+            .filteredOn(event -> event.getLevel() == Level.ERROR)
+            .as("丢掉这一次推送必须留恰好一条 ERROR（带原始异常），不能静默吞掉")
+            .singleElement()
+            .satisfies(event -> {
+                assertThat(event.getFormattedMessage()).contains("事件序列化失败", "type=x");
+                assertThat(event.getThrowableProxy()).isInstanceOf(ThrowableProxy.class);
+            });
+    }
+
+    @Test
+    void publish事件为null不抛也不发送() throws Exception {
+        WebSocketSession session = openSession("s1");
+        hub.register(USER, session);
+
+        // 先登记一条连接，publish 才会走到序列化分支——空集合会短路，咬不住这条回归
+        assertThatCode(() -> hub.publish(USER, null))
+            .as("null 事件是调用方误用：publish 的 never-throws 契约不因误用而破")
+            .doesNotThrowAnyException();
+
+        verify(session, never()).sendMessage(any(TextMessage.class));
+        assertThat(hub.isOnline(USER)).as("误用不该连坐已登记的连接").isTrue();
     }
 
     @Test

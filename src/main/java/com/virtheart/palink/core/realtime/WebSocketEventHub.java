@@ -63,6 +63,10 @@ public class WebSocketEventHub implements RealtimePublisher {
 
     @Override
     public void publish(long userId, RealtimeEvent event) {
+        if (event == null) {
+            // 调用方误用：静默返回——放行的话 event.json() 的 NPE 会被 catch 住，日志行 event.type() 再解引用一次抛回调用方
+            return;
+        }
         Set<WebSocketSession> set = sessions.get(userId);
         if (set == null || set.isEmpty()) {
             return;

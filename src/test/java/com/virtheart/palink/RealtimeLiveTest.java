@@ -71,7 +71,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p><b>它不做什么</b>：<b>不写任何业务行</b>——事件由 {@code publisher.publish} 直发，
  * 不走 {@code MessageWriter.append}（"写完即发"由 {@code MessageWriterRealtimeTest} 单测钉住，
  * 真库里的 append 由他的手动验收覆盖）。唯一的写入是 Sa-Token 在 Redis 里的 token 记录——铸 token 就是为了它。
- * 用户 id 不猜：{@code -Dpalink.test.user-id} 缺了当场红（理由见跑法——默认读"库里第一行"等于把
+ * 用户 id 不猜：{@code -Dpalink.test.user-id} 缺了/非数字都当场红（原因见跑法——默认读"库里第一行"等于把
  * 他正在登录的那个账号列为头号候选来顶下线）。
  *
  * <p><b>为什么发事件前要等一拍 isOnline</b>：101 响应先于服务端的 {@code afterConnectionEstablished}
@@ -218,7 +218,7 @@ class RealtimeLiveTest {
     }
 
     /**
-     * 用户 id：{@code -Dpalink.test.user-id} <b>必填</b>，缺失/空白直接红——不猜、不默认。
+     * 用户 id：{@code -Dpalink.test.user-id} <b>必填</b>，缺失/空白/非数字都当场红——不猜、不默认。
      *
      * <p>这个号会被铸一把真登录会话，而 {@code sa-token.is-concurrent=false} 会顶掉它已有的会话：
      * 之前默认读 {@code cue_user} 的第一行，等于把"正在登录的那个账号"列为头号候选来踢下线（Ruling 12）。
@@ -230,7 +230,13 @@ class RealtimeLiveTest {
             throw new AssertionError("-Dpalink.test.user-id=<id> 必填：这条测试会给该账号铸一把登录会话，"
                 + "is-concurrent=false 下会顶掉它已有的会话，别用你正在登录的账号");
         }
-        return Long.parseLong(raw);
+        try {
+            return Long.parseLong(raw);
+        }
+        catch (NumberFormatException ex) {
+            throw new AssertionError("-Dpalink.test.user-id=" + raw + " 不是数字：期望一个整数用户 id"
+                + "（如 -Dpalink.test.user-id=1），别用你正在登录的账号", ex);
+        }
     }
 
     /**

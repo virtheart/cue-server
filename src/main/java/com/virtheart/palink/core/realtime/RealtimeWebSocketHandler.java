@@ -9,7 +9,8 @@ import org.springframework.web.socket.handler.TextWebSocketHandler;
 
 /**
  * 会话生命周期与心跳。业务事件一律由 {@link RealtimePublisher} 推，本类只做三件事：
- * 上线下线登记、ping→pong、关连接时的兜底（关不掉只记日志——一个死连接不该有上抛的异常）。
+ * 上线下线登记、ping→pong、关连接时注销；类里唯一记日志的失败面是回 pong 失败（warn 后不上抛——
+ * 往死连接发消息失败不该有任何上抛的异常），关连接路径没有别的兜底。
  *
  * <p>ping 的判定不解析 JSON：负载里包含引号包起来的 {@code "ping"} 记号即回 pong——
  * 不是按信封 {@code type} 判、也不是整串相等；{@code {"v":1,"type":"ping"}} 只是"包含"该记号。
