@@ -33,3 +33,6 @@ build/
 .vscode/
 
 .env
+
+# SDD 工作区（计划执行的临时账本、brief、报告，不进仓库）
+.superpowers/
