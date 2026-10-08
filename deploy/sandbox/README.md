@@ -69,7 +69,7 @@ Kubernetes API server 的 pod-proxy 打这四个 POST 与一个 `/healthz`。
 | 串行锁 5 秒内排不到 | **400** `{"ok":false,"detail":"sandbox busy","code":"busy"}` | 工具级且**可重试**：`SandboxInstructionException(retryable=true)`，退避再发一次；同一个沙箱一次只跑一件事 |
 | 请求体长度不对（坏 `Content-Length` / 负数）/ 用了 `Transfer-Encoding: chunked` | **400** / **411**，并关连接 | 调用姿势错了；不是沙箱故障 |
 | 命令本身跑失败（`exit_code != 0`） | **200** + `exit_code` | 正常结果，不是 HTTP 错误 |
-| 其它异常（镜像里缺二进制、磁盘/内核层面的故障） | **500** `{"ok":false,"detail":"类型: 原因"}` | 沙箱级：`SandboxUnavailableException`，交 Task 13 的生命周期处理 |
+| 其它异常（镜像里缺二进制、磁盘/内核层面的故障） | **500** `{"ok":false,"detail":"类型: 原因"}` | 沙箱级：`SandboxUnavailableException`。执行途中遇到它就**上报、不重建**（Task 15 把它转成结构化失败喂回模型并停这一轮）；重建 Pod 要等对账（Task 14）证明那个 Pod 真的不在之后——一个 5xx/404 同样可能来自 RBAC 没给 `pods/proxy`，当场重建等于把"每个沙箱都起不来"放大成反复建 Pod |
 | `Popen` 起不来：`/bin/bash`（或 `/workspace`）不在镜像里 | **500**（同上） | 沙箱级。文件路由上的 `FileNotFoundError` 是 400（"那个文件不存在"），`/exec` 里的是 500（"这个容器缺二进制"）——同一个 errno，两个档，别并到 4xx 那一堆里去 |
 | 连不上 / 读超时 / 响应不是 JSON | —（没有 HTTP 语义） | 沙箱级，同上 |
 

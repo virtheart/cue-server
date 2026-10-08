@@ -1,5 +1,8 @@
 package com.virtheart.palink.core.sandbox;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.virtheart.palink.core.k8s.ClusterExhaustedException;
 import com.virtheart.palink.core.k8s.ClusterPool;
 import com.virtheart.palink.core.k8s.NodeCapacityReader.Allocatable;
@@ -7,19 +10,22 @@ import com.virtheart.palink.core.sandbox.SandboxGateway.SandboxFileEntry;
 import com.virtheart.palink.entity.K8sCluster;
 import com.virtheart.palink.entity.Sandbox;
 import com.virtheart.palink.mapper.SandboxMapper;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DuplicateKeyException;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
@@ -38,7 +44,12 @@ import static org.mockito.Mockito.when;
 /**
  * acquire 的分支就是 spec §3.3 那几段话，逐条钉：
  * 复用已有非终态沙盒（并顺延 expires_at）、没有则选集群插 RESERVED、建 Pod 在锁外、
- * 等就绪转 RUNNING、任何一步失败转 FAILED（额度自然消失）、
+ * 等就绪转 RUNNING、建失败的收尾分两档（Ruling 41：spec §3.3 与 §6 的并集，判据是
+ * <b>这次调用能不能证明集群里没有 Pod 对象</b>）：
+ * 证得出的（客户端根本没建起来 = 请求没发出去、API Server 明确回 4xx = 请求被处理过并被拒）转 FAILED，
+ * 额度立刻消失；证不出来的（没有状态码、5xx、连接级、压根不是 SandboxFailureException 的东西——含 Error）
+ * 转 RELEASING 留下非终态钩子，交回收器（Task 14）按 pod_name 对账；
+ * 等就绪失败时 Pod 确实存在，按 §6 转 FAILED 并带日志尾部。
  * 建 Pod 超时【不】换集群重试（否则一次超时会留下两个集群各一个容器）。
  *
  * <p>"不复用别人的行"这条也在：acquire 只按本 agentId 查，userId 用于跨用户拒绝。
@@ -46,11 +57,15 @@ import static org.mockito.Mockito.when;
  *
  * <p>另外三条是这一层最贵的事实，各自有专门的测试，不靠注释维持：
  * <ol>
- *   <li><b>任何不是"交出一个 RUNNING 沙盒"的退出，都不许在 cue_sandbox 里留下非终态行</b>
- *       （{@link #acquire的每一条非RUNNING退出都不留下非终态行()}）。那一行就是 {@code uk_agent_active}
- *       的额度本体，留下它等于把这个 Agent 永久卡死。</li>
+ *   <li><b>任何不是"交出一个 RUNNING 沙盒"的退出，都不许在 cue_sandbox 里留下一条没人认领的行</b>
+ *       （{@link #acquire的每一条非RUNNING退出要么打上终态要么留RELEASING()}）。那一行就是 {@code uk_agent_active}
+ *       的额度本体，留下它等于把这个 Agent 永久卡死。Ruling 41 之后这条有两档：打上终态，
+ *       <b>或</b>（且只在"建 Pod 结果未知"那一档）留下 RELEASING——留 RELEASING 是有意的：
+ *       FAILED 会把行从 {@code sumActiveUsage} 里摘掉，而那一刻容器可能还活着，
+ *       代价是这个 Agent 在回收器收掉它之前拿不到新沙盒（spec §3.3 接受这个窗口）。</li>
  *   <li><b>状态迁移一律走带前置条件的 {@code transition(...)}</b>，返回 0 就是"被并发改走了"，
- *       必须当场发现、当场不接管（{@link #转RUNNING时被回收器抢走就不交出这个沙盒()}）。</li>
+ *       必须当场发现、当场不接管（{@link #转RUNNING时被回收器抢走就不交出这个沙盒()}、
+ *       {@link #转STARTING时被抢走就根本不去建Pod()}）。</li>
  *   <li><b>exec 的两档失败分开处置</b>：4xx 是指令级，原样抛回、不判沙盒死亡；
  *       5xx/连接级是沙箱级，也原样抛回，但"这个 Pod 真没了"由对账判定，不在这里顺手重建。</li>
  * </ol>
@@ -58,8 +73,15 @@ import static org.mockito.Mockito.when;
  * <p>桩的形状有一处必须说明：{@code transition}/{@code markTerminal}/{@code renewExpiresAt} 都是
  * 返回影响行数的守卫式更新，而 Mockito 对没桩过的 int 方法返回 0——实现会把 0 读成"被并发改走"。
  * 所以 {@link Harness} 把"没人抢"这件事显式桩成 1，要演并发抢先的测试再各自覆写回 0。
+ *
+ * <p>{@code release} 跑在调用方的 {@code finally} 里，四条写一个都不许外抛（Ruling 40），
+ * 而"库里那一行还归不归我管"只能从 {@code markTerminal} 的返回值看（M4）：返回 0 时内存里那份
+ * 不许改成终态，因为 Task 15 会拿着这个对象跨调用继续用、{@code requireRunning} 读的就是内存状态。
  */
 class SandboxLifecycleTest {
+
+    /** 失败路径本来就要打 warn/error；把这一层的日志收进内存而不是刷进裸跑输出（同 NodeCapacityReaderTest 的做法）。 */
+    private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
 
     private SandboxMapper mapper;
 
@@ -83,6 +105,12 @@ class SandboxLifecycleTest {
     private static final class FakeGateway implements SandboxGateway {
 
         final List<String> calls = new ArrayList<>();
+
+        /**
+         * 删过的那些 Pod 句柄（{@code calls} 里只写着"delete"，看不出删的是哪个 Pod）。
+         * Ruling 41 情形 3 要断言的正是"没有句柄也按行自己的 namespace/pod_name 删一次"。
+         */
+        final List<SandboxHandle> deleted = new ArrayList<>();
 
         private final List<String> trace;
 
@@ -134,21 +162,26 @@ class SandboxLifecycleTest {
 
         @Override
         public void deletePod(K8sCluster cluster, SandboxHandle handle) {
+            deleted.add(handle);
             record("delete");
             if (failDelete != null) {
                 throw failDelete;
             }
         }
 
+        /**
+         * 这两个方法本层一次都不该调（复核 M11）。桩成"当场炸"而不是返回一个好值：
+         * {@code podGone} 是回收器（Task 14）的活儿，{@code tailLogs} 的内容已由网关拼进失败消息
+         * （{@code ；日志尾部=}），再取一次只会把同一段 400 字符塞进 512 字符的列两遍。
+         */
         @Override
         public boolean podGone(K8sCluster cluster, SandboxHandle handle) {
-            record("gone");
-            return true;
+            throw new AssertionError("生命周期不该问 podGone：Pod 在不在由对账（Task 14）判");
         }
 
         @Override
         public String tailLogs(K8sCluster cluster, SandboxHandle handle, int lines) {
-            return "agent not listening";
+            throw new AssertionError("生命周期不该自己取日志尾部：网关的失败消息里已经带了");
         }
 
         @Override
@@ -214,6 +247,9 @@ class SandboxLifecycleTest {
 
         private final List<String> insertedPodUids = new ArrayList<>();
 
+        /** pod_name 也在落库当时取：情形 3 的删除只能按这一列做，事后读会被同一个对象改掉的字段不可信。 */
+        private final List<String> insertedPodNames = new ArrayList<>();
+
         private final List<LocalDateTime> insertedExpiresAt = new ArrayList<>();
 
         private final SandboxLifecycle lifecycle;
@@ -226,6 +262,7 @@ class SandboxLifecycleTest {
                 Sandbox row = invocation.getArgument(0, Sandbox.class);
                 insertedStates.add(row.getState());
                 insertedPodUids.add(row.getPodUid());
+                insertedPodNames.add(row.getPodName());
                 insertedExpiresAt.add(row.getExpiresAt());
                 trace.add("insert:" + row.getState());
                 row.setId(9L);
@@ -252,6 +289,10 @@ class SandboxLifecycleTest {
 
     @BeforeEach
     void setUp() {
+        logs.start();
+        Logger logger = logger();
+        logger.addAppender(logs);
+        logger.setAdditive(false);     // 失败路径的 warn/error 只进内存列表，不把带栈的日志刷进裸跑输出
         harness = new Harness();
         mapper = harness.mapper;
         clusterPool = harness.clusterPool;
@@ -260,6 +301,23 @@ class SandboxLifecycleTest {
         properties = harness.properties;
         trace = harness.trace;
         lifecycle = harness.lifecycle;
+    }
+
+    @AfterEach
+    void detachAppender() {
+        Logger logger = logger();
+        logger.detachAppender(logs);
+        logger.setAdditive(true);
+        logs.stop();
+    }
+
+    private static Logger logger() {
+        return (Logger) LoggerFactory.getLogger(SandboxLifecycle.class);
+    }
+
+    /** 这一轮打出来的日志正文：只有"返回值问不到"的那几档（markTerminal 打上 0 行、库写不进去）才用它。 */
+    private List<String> loggedMessages() {
+        return logs.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
     }
 
     private static K8sCluster cluster() {
@@ -288,24 +346,59 @@ class SandboxLifecycleTest {
 
     /**
      * acquire 的每一条退出都要过这一关：除了"交出一个 RUNNING 沙盒"，任何一种失败都不许
-     * 在 cue_sandbox 里留下非终态行——那一行就是 {@code uk_agent_active} 占着的额度，
+     * 在 cue_sandbox 里留下一条<b>没人认领</b>的行——那一行就是 {@code uk_agent_active} 占着的额度，
      * 留着它这个 Agent 以后每次 acquire 都会撞上"已经有一条活沙盒"，而那条谁也不会来收。
      *
-     * <p>单测里问不到数据库，能问的是 Mapper：插过的每一行都必须再被 {@code markTerminal} 一次。
+     * <p>Ruling 41 之后这一关有两档出口：打上终态，<b>或</b>（且只在"建 Pod 结果未知"那一档）
+     * 把行转成 RELEASING。后一档不是放水：FAILED 是终态，会把这一行从 {@code sumActiveUsage}
+     * （{@code SandboxMapper.java} 的 {@code active_flag = 1}）里摘掉，而那一刻容器可能还活着——
+     * 账上看不见的容器最危险。RELEASING 留住非终态行，回收器（Task 14）才能按 pod_name 对上号；
+     * 代价是这个 Agent 在那之前拿不到新沙盒，而这是 spec §3.3 明确接受的窗口。
      *
-     * @param mapper 这一轮的账本
+     * <p>单测里问不到数据库，能问的是 Mapper：插过的每一行都必须要么再被 {@code markTerminal} 一次、
+     * 要么被 {@code transition(…, RELEASING, …)} 一次。
+     *
+     * @param mapper         这一轮的账本
+     * @param allowReleasing 这条退出是不是"结果未知"那一档（只有它允许留 RELEASING，其余一档都不许）
      */
-    private static void assertNoNonTerminalRowBehind(SandboxMapper mapper) {
+    private static void assertNoNonTerminalRowBehind(SandboxMapper mapper, boolean allowReleasing) {
         ArgumentCaptor<Sandbox> inserted = ArgumentCaptor.forClass(Sandbox.class);
         verify(mapper, atLeast(0)).insert(inserted.capture());
         if (inserted.getAllValues().isEmpty()) {
             return;        // 一行都没插过（架构不合、集群满）：本来就没有东西可留
         }
         ArgumentCaptor<Long> terminalIds = ArgumentCaptor.forClass(Long.class);
-        verify(mapper, atLeastOnce()).markTerminal(terminalIds.capture(), anyString(), anyString());
-        assertThat(inserted.getAllValues()).extracting(Sandbox::getId)
-            .as("插过的行必须都打上终态")
-            .isSubsetOf(terminalIds.getAllValues());
+        verify(mapper, atLeast(0)).markTerminal(terminalIds.capture(), anyString(), anyString());
+        List<Long> releasingIds = releasingTransitionIds(mapper);
+        if (!allowReleasing) {
+            assertThat(releasingIds)
+                .as("只有建 Pod 结果未知那一档（Ruling 41 情形 3）才许留 RELEASING 行")
+                .isEmpty();
+        }
+        for (Sandbox row : inserted.getAllValues()) {
+            assertThat(terminalIds.getAllValues().contains(row.getId()) || releasingIds.contains(row.getId()))
+                .as("行 " + row.getId() + " 既没打上终态也没转成 RELEASING")
+                .isTrue();
+        }
+    }
+
+    /** 旧口径（只认终态）：除"建 Pod 结果未知"以外的每一条退出都走这一条。 */
+    private static void assertNoNonTerminalRowBehind(SandboxMapper mapper) {
+        assertNoNonTerminalRowBehind(mapper, false);
+    }
+
+    /** 被 {@code transition(…, RELEASING, …)} 转走的那些行 id。 */
+    private static List<Long> releasingTransitionIds(SandboxMapper mapper) {
+        ArgumentCaptor<Long> ids = ArgumentCaptor.forClass(Long.class);
+        ArgumentCaptor<String> to = ArgumentCaptor.forClass(String.class);
+        verify(mapper, atLeast(0)).transition(ids.capture(), anyString(), to.capture(), anyString());
+        List<Long> kept = new ArrayList<>();
+        for (int i = 0; i < to.getAllValues().size(); i++) {
+            if (SandboxStates.RELEASING.equals(to.getAllValues().get(i))) {
+                kept.add(ids.getAllValues().get(i));
+            }
+        }
+        return kept;
     }
 
     @Test
@@ -379,10 +472,19 @@ class SandboxLifecycleTest {
         });
     }
 
+    /**
+     * Ruling 41 情形 2：API Server 明确回 4xx —— 请求被处理过并被拒了，所以这一趟<b>能</b>断定
+     * 集群里没有 Pod 对象，转 FAILED 让额度立刻消失。
+     *
+     * <p>原 brief 这条桩的是裸 {@code IllegalStateException("422 insufficient cpu")}，
+     * 而"422"只在措辞里、没有任何结构化状态码，按 Ruling 41 属于情形 3（结果未知 → RELEASING）；
+     * 换成网关那一条带 422 的沙箱级异常，测的才是这一档真正的判据（{@code httpStatus()}，不是消息字串）。
+     */
     @Test
     void 建Pod失败时转FAILED让额度消失且不换集群重试() {
         when(mapper.selectActiveByAgent(3L)).thenReturn(null);
-        gateway.failCreate = new IllegalStateException("422 insufficient cpu");
+        gateway.failCreate = new SandboxUnavailableException(SandboxFailureException.Reason.POD_API_FAILURE,
+            "/pods", 422, "创建 Pod 失败：insufficient cpu");
 
         assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L))
             .isInstanceOf(SandboxUnavailableException.class)
@@ -393,6 +495,137 @@ class SandboxLifecycleTest {
         assertNoNonTerminalRowBehind(mapper);
         // 没建成的 Pod 不存在，也就没有可删的；更不许换个集群再建一个
         assertThat(gateway.calls).containsExactly("create");
+    }
+
+    /** Ruling 41 情形 3 的另一半：结果未知（这里连 HTTP 语义都没有）时不许转 FAILED。 */
+    @Test
+    void 建Pod抛出裸的JDK异常时结果未知所以转RELEASING并按pod_name删一次() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        gateway.failCreate = new IllegalStateException("Socket timeout while creating the pod");
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L))
+            .isInstanceOf(SandboxUnavailableException.class)
+            .hasMessageContaining("Socket timeout");
+
+        // 转成 RELEASING（沿用既有那条 transition，不新增 SQL），并【不】markTerminal：
+        // FAILED 会把行从 sumActiveUsage 里摘掉，而这个容器可能真的还活着
+        verify(mapper).transition(any(), eq(SandboxStates.STARTING), eq(SandboxStates.RELEASING),
+            contains("Socket timeout"));
+        verify(mapper, never()).markTerminal(any(), anyString(), anyString());
+        assertNoNonTerminalRowBehind(mapper, true);
+        // 没有句柄也知道删哪个：pod_name 是 reserve() 在建 Pod 之前写进行里的那一列
+        assertThat(gateway.deleted).singleElement().satisfies(handle -> {
+            assertThat(handle.namespace()).isEqualTo("palink-sandbox");
+            assertThat(handle.podName()).isEqualTo(harness.insertedPodNames.get(0));
+        });
+    }
+
+    /** 连接级失败（{@code TRANSPORT_FAILURE}，没有状态码）同样是"结果未知"：请求可能已经到 etcd 了。 */
+    @Test
+    void 建Pod是连接级失败时也按结果未知处理转RELEASING() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        gateway.failCreate = new SandboxUnavailableException(SandboxFailureException.Reason.TRANSPORT_FAILURE,
+            "连接被重置");
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L)).isInstanceOf(SandboxUnavailableException.class);
+
+        verify(mapper).transition(any(), eq(SandboxStates.STARTING), eq(SandboxStates.RELEASING), anyString());
+        verify(mapper, never()).markTerminal(any(), anyString(), anyString());
+        assertThat(gateway.deleted).singleElement()
+            .satisfies(handle -> assertThat(handle.podName()).isEqualTo(harness.insertedPodNames.get(0)));
+    }
+
+    /** 5xx 是 API Server 自己倒了，不是"请求被拒"——它证明不了没有 Pod。 */
+    @Test
+    void 建Pod被API_Server回5xx时转RELEASING而不是FAILED() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        gateway.failCreate = new SandboxUnavailableException(SandboxFailureException.Reason.API_SERVER_STATUS,
+            "/pods", 500, "创建 Pod 失败：etcd unavailable");
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L)).isInstanceOf(SandboxUnavailableException.class);
+
+        verify(mapper).transition(any(), eq(SandboxStates.STARTING), eq(SandboxStates.RELEASING), anyString());
+        verify(mapper, never()).markTerminal(any(), anyString(), anyString());
+    }
+
+    /**
+     * Ruling 41 情形 1：客户端根本没建起来 = 一个字节都没发出去，这才敢断定没有 Pod。
+     * 这一档如果也转 RELEASING，就是拿"对账钩子"当挡箭牌，把一条明明可以立刻还额度的行压到 1800 秒。
+     */
+    @Test
+    void 建Pod时客户端就没建起来时转FAILED因为请求根本没发出去() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        gateway.failCreate = new SandboxUnavailableException(SandboxFailureException.Reason.CLIENT_UNAVAILABLE,
+            "集群 orbstack 的客户端建不起来");
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L))
+            .isInstanceOf(SandboxUnavailableException.class)
+            .hasMessageContaining("客户端建不起来");
+
+        verify(mapper).markTerminal(any(), eq(SandboxStates.FAILED), anyString());
+        verify(mapper, never()).transition(any(), anyString(), eq(SandboxStates.RELEASING), anyString());
+        assertNoNonTerminalRowBehind(mapper);
+        // 一个请求都没发出去，也就没有任何东西要删
+        assertThat(gateway.calls).containsExactly("create");
+        assertThat(gateway.deleted).isEmpty();
+    }
+
+    /**
+     * Ruling 41 情形 4：createPod 已经返回过句柄，Pod 确实存在——这一档不归"结果未知"管，
+     * 照 §6 打 FAILED（额度还回去）并把日志尾部带进 stop_reason，再自己把半成品删掉。
+     */
+    @Test
+    void 建Pod成功后等就绪失败时Pod确实存在所以照旧打FAILED并删掉那个句柄() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        gateway.failReady = new SandboxUnavailableException(SandboxFailureException.Reason.HEALTHZ_NOT_READY,
+            "Pod ready 但 /healthz 不达标（没答话，15 秒的窗口已用完）；日志尾部=ModuleNotFoundError");
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L)).isInstanceOf(SandboxUnavailableException.class);
+
+        verify(mapper).markTerminal(any(), eq(SandboxStates.FAILED), contains("ModuleNotFoundError"));
+        verify(mapper, never()).transition(any(), anyString(), eq(SandboxStates.RELEASING), anyString());
+        // 删的是 createPod 交回来的那一个句柄（带 uid），不是按名字猜的
+        assertThat(gateway.deleted).singleElement().satisfies(handle ->
+            assertThat(handle.podUid()).isEqualTo("uid-new"));
+    }
+
+    /**
+     * 复核 M1：{@code RESERVED→STARTING} 返回 0 时<b>绝不能</b>再往下走建 Pod。
+     * 这一条以前是空的：删掉实现里第一个 {@code requireTransition} 检查，24 条测试全绿，
+     * 而后果是"在一行已经不归我们管的行上建出一个 Pod"。
+     */
+    @Test
+    void 转STARTING时被抢走就根本不去建Pod() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        when(mapper.transition(any(), eq(SandboxStates.RESERVED), eq(SandboxStates.STARTING), anyString()))
+            .thenReturn(0);
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L))
+            .isInstanceOf(SandboxUnavailableException.class)
+            .hasMessageContaining("并发改走");
+
+        assertThat(gateway.calls).as("行已经不是我们的了，一个 Pod 都不许建").isEmpty();
+        // 这一步在 createPod 之前，请求根本没发出去 → 按 FAILED 收尾（不是 RELEASING）
+        verify(mapper).markTerminal(any(), eq(SandboxStates.FAILED), anyString());
+        assertNoNonTerminalRowBehind(mapper);
+    }
+
+    /**
+     * Ruling 40 + M4：{@code markTerminal} 返回 0 意思是"这一行已经不归我管"（类注释就是这么写的）。
+     * 建失败的收尾那一档里那个对象交不出去，所以能问的只有日志——它必须说清是"0 行"而不是不打任何标记，
+     * 否则运维看见 {@code FAILED} 三个字就会以为库里那行已经收掉了。
+     */
+    @Test
+    void 建沙盒失败而markTerminal打上0行时日志要说清这一行没被收掉() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        when(mapper.markTerminal(any(), anyString(), anyString())).thenReturn(0);
+        gateway.failCreate = new SandboxUnavailableException(SandboxFailureException.Reason.POD_API_FAILURE,
+            "/pods", 403, "创建 Pod 失败：pods is forbidden");
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L)).isInstanceOf(SandboxUnavailableException.class);
+
+        assertThat(loggedMessages()).anySatisfy(text ->
+            assertThat(text).contains("markTerminal").contains("0 行"));
     }
 
     @Test
@@ -539,6 +772,12 @@ class SandboxLifecycleTest {
         verify(mapper, never()).markTerminal(any(), anyString(), anyString());
     }
 
+    /**
+     * Ruling 34 那一半（Error 也必须收尾再原样抛出去）没变，Ruling 41 这一半变了：
+     * 从 {@code createPod} 里炸出来的 Error <b>不是</b>一个 SandboxFailureException，
+     * 于是"没有 Pod"这件事根本证明不了（{@code NoClassDefFoundError} 完全可能发生在响应
+     * 反序列化那一侧，而 Pod 已经建出来了）——按情形 3 留 RELEASING，交对账按 pod_name 收。
+     */
     @Test
     void 网关里炸出Error也要收尾并原样抛出() {
         when(mapper.selectActiveByAgent(3L)).thenReturn(null);
@@ -548,8 +787,12 @@ class SandboxLifecycleTest {
 
         // 与 Task 9 的 AgentRunner 同一口径：Error 也必须把行收掉再抛出去，
         // 否则 uk_agent_active 会被一条 STARTING 行永久卡住，而栈里看不见这件事
-        verify(mapper).markTerminal(any(), eq(SandboxStates.FAILED), anyString());
-        assertNoNonTerminalRowBehind(mapper);
+        verify(mapper).transition(any(), eq(SandboxStates.STARTING), eq(SandboxStates.RELEASING),
+            contains("依赖不在镜像里"));
+        verify(mapper, never()).markTerminal(any(), anyString(), anyString());
+        assertThat(gateway.deleted).singleElement()
+            .satisfies(handle -> assertThat(handle.podName()).isEqualTo(harness.insertedPodNames.get(0)));
+        assertNoNonTerminalRowBehind(mapper, true);
     }
 
     @Test
@@ -612,6 +855,124 @@ class SandboxLifecycleTest {
         verify(mapper).markTerminal(5L, SandboxStates.RELEASED, "任务结束");
     }
 
+    /**
+     * Ruling 40 的第二个抛出点：{@code transition} 自己抛（库里那一行了不了、连接断了）。
+     * 方法自己的注释说了"四条写一个都不许外抛"，而 {@code settleFailed} 早就把同一句包住了 —
+     * 删掉那层 guard 的话这里红：异常会从调用方的 {@code finally} 里逃出去顶掉真正的原因。
+     */
+    @Test
+    void release里transition抛出的数据库异常不许从finally里抛出去() {
+        when(mapper.transition(any(), anyString(), anyString(), anyString()))
+            .thenThrow(new DataAccessResourceFailureException("cue_sandbox 连不上"));
+        Sandbox sandbox = existing(SandboxStates.RUNNING);
+
+        assertThatCode(() -> lifecycle.release(sandbox, "任务结束")).doesNotThrowAnyException();
+
+        // 账本写不进去不等于"那就不必停了"：删 Pod 与打终态两步照做，Pod 才是真正吃节点的东西
+        assertThat(gateway.calls).contains("delete");
+        verify(mapper).markTerminal(5L, SandboxStates.RELEASED, "任务结束");
+    }
+
+    /**
+     * Ruling 40 的第三个抛出点：{@code markTerminal} 自己抛。
+     * 这一档比 {@code transition} 那一档严重：库里那一行还留在非终态里占住 {@code uk_agent_active}，
+     * 只有回收器能放它走，所以日志得是 ERROR 并说出这一点；而内存里那份<b>不许</b>改成 RELEASED（M4）。
+     */
+    @Test
+    void release里markTerminal抛出的数据库异常也不许从finally里抛出去() {
+        when(mapper.markTerminal(any(), anyString(), anyString()))
+            .thenThrow(new DataAccessResourceFailureException("cue_sandbox 连不上"));
+        Sandbox sandbox = existing(SandboxStates.RUNNING);
+
+        assertThatCode(() -> lifecycle.release(sandbox, "任务结束")).doesNotThrowAnyException();
+
+        assertThat(gateway.calls).contains("delete");
+        assertThat(sandbox.getState()).as("库里那一行还是非终态，内存里不许说成已释放")
+            .isEqualTo(SandboxStates.RELEASING);
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text)
+            .contains("没能打上 RELEASED").contains("uk_agent_active"));
+    }
+
+    /**
+     * 复核 M4：{@code markTerminal} 返回 0 是"这行已经不归我管"（类注释自己写的读法）。
+     * 这时候把内存改成 RELEASED 就是在对拿着这一行的人说谎——Task 15 会跨调用持有这个对象，
+     * 而 {@code requireRunning} 读的正是内存里的状态。
+     */
+    @Test
+    void release的markTerminal返回0时不把内存状态说成已释放() {
+        when(mapper.markTerminal(any(), anyString(), anyString())).thenReturn(0);
+        Sandbox sandbox = existing(SandboxStates.RUNNING);
+
+        lifecycle.release(sandbox, "任务结束");
+
+        assertThat(sandbox.getState()).isEqualTo(SandboxStates.RELEASING);
+        assertThat(loggedMessages()).anySatisfy(text -> assertThat(text).contains("0 行"));
+    }
+
+    /**
+     * 复核 M2：{@code stop_reason} 的截断必须<b>留尾</b>而不是留头。
+     * 网关那两条失败消息把 {@code ；日志尾部=} 放在最后（{@code Fabric8SandboxGateway.waitReady}），
+     * 整句可以到 ~900 字符（{@code summary()} ≤300 + 尾部 ≤400），而列是 VARCHAR(512)——
+     * 按头截断时恰好把 spec §6 点名要的那段日志切掉，留下的全是"没用的前半句"。
+     */
+    @Test
+    void 建沙盒失败的截断保住的是日志尾部而不是头部() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        String noise = "拉取镜像中 layer sha256:aaaa 已完成 ".repeat(60);
+        gateway.failReady = new SandboxUnavailableException(SandboxFailureException.Reason.HEALTHZ_NOT_READY,
+            "Pod ready 但 /healthz 不达标（" + noise + "15 秒的窗口已用完）；日志尾部=OOMKilled agent 退出码 137");
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L)).isInstanceOf(SandboxUnavailableException.class);
+
+        ArgumentCaptor<String> reason = ArgumentCaptor.forClass(String.class);
+        verify(mapper).markTerminal(any(), eq(SandboxStates.FAILED), reason.capture());
+        String stored = reason.getValue();
+        assertThat(stored).hasSizeLessThanOrEqualTo(500)
+            .startsWith("建沙盒失败：")                     // 固定前缀是这句话的身份，不能跟着一起被切
+            .endsWith("日志尾部=OOMKilled agent 退出码 137");   // 尾部才是运维要看的那一段
+    }
+
+    /** 复核 M5：ready 之后那一段余量是网关的两个常量之和，抄成字面量就会随网关漂移。 */
+    @Test
+    void 就绪余量是从网关那两个常量推出来的() {
+        assertThat(SandboxLifecycle.startingBudgetSeconds(properties))
+            .isEqualTo(properties.getPodReadyTimeoutSeconds()
+                + Fabric8SandboxGateway.HEALTHZ_WINDOW_SECONDS + Fabric8SandboxGateway.HEALTHZ_WAIT_SECONDS);
+    }
+
+    /**
+     * 复核 M6：{@code acquire} 对外说的是"交出 RUNNING 或抛 {@code SandboxUnavailableException}"，
+     * 而 {@code insert} 那一趟除了唯一键撞车还会别的（连接断了、列太长）。
+     * 裸的 {@code DataAccessException} 逃出去等于让工具面（Task 15）接不住——它只 catch 沙箱失败那一族。
+     */
+    @Test
+    void 占位插入撞上非唯一键的数据库故障时也归到沙箱级() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(null);
+        when(mapper.insert(any(Sandbox.class))).thenThrow(new DataAccessResourceFailureException("库断了"));
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L))
+            .isInstanceOf(SandboxUnavailableException.class)
+            .hasCauseInstanceOf(DataAccessException.class);
+
+        // 那一行根本没插进去：不许 markTerminal（把它当成我们收掉的行是假账），也不许建 Pod
+        verify(mapper, never()).markTerminal(any(), anyString(), anyString());
+        assertThat(gateway.calls).isEmpty();
+    }
+
+    /** 同一档的另一半：复用路径上 {@code task_id} 写不进去也是沙箱级，不是裸的 MyBatis 异常。 */
+    @Test
+    void 复用路径上task_id写不进去时归到沙箱级而不是让数据库异常逃出去() {
+        when(mapper.selectActiveByAgent(3L)).thenReturn(existing(SandboxStates.RUNNING));
+        when(mapper.updateById(any(Sandbox.class))).thenThrow(new DataAccessResourceFailureException("库断了"));
+
+        assertThatThrownBy(() -> lifecycle.acquire(3L, 1L, 7L))
+            .isInstanceOf(SandboxUnavailableException.class)
+            .hasCauseInstanceOf(DataAccessException.class);
+
+        // 行本身好好的（RUNNING、归这个 Agent），只是 task_id 没写上——不许顺手把它判死
+        verify(mapper, never()).markTerminal(any(), anyString(), anyString());
+    }
+
     @Test
     void 终态沙盒不能被继续用() {
         Sandbox sandbox = existing(SandboxStates.RELEASED);
@@ -650,7 +1011,8 @@ class SandboxLifecycleTest {
         Throwable thrown = catchThrowable(() -> lifecycle.exec(sandbox, "cat ../../etc/passwd", 30L));
 
         assertThat(thrown).isInstanceOf(SandboxInstructionException.class);
-        assertThat(thrown).isNotInstanceOf(SandboxUnavailableException.class);
+        // 只断言"是指令级"就够了：这一族两个子类互斥，再补一条 isNotInstanceOf(SandboxUnavailableException)
+        // 永远为真（复核 M8 / Ruling 32 的口径），所以这里不写那种挡不住任何东西的断言
         assertThat(thrown).hasMessageContaining("路径越界");
         // 不 launder：一个少打一个字符的指令不该变成"这个沙箱没了"
         verify(mapper, never()).markTerminal(any(), anyString(), anyString());
@@ -698,29 +1060,62 @@ class SandboxLifecycleTest {
         verify(mapper, atLeast(4)).renewExpiresAt(eq(5L), any(LocalDateTime.class));
     }
 
-    @Test
-    void acquire的每一条非RUNNING退出都不留下非终态行() {
-        Map<String, Consumer<Harness>> exits = new LinkedHashMap<>();
-        exits.put("镜像架构不合", h -> when(h.checker.check(anyString()))
-            .thenReturn(new ImageManifestChecker.Result(false, "ARCH_MISSING: 缺 linux/arm64")));
-        exits.put("集群挑不出", h -> when(h.clusterPool.pick(any(SandboxProfile.class)))
-            .thenThrow(ClusterExhaustedException.withoutEligibleCluster(List.of("orbstack 没启用"))));
-        exits.put("建Pod失败", h -> h.gateway.failCreate = new IllegalStateException("422 资源不够"));
-        exits.put("等就绪失败", h -> h.gateway.failReady =
-            new SandboxUnavailableException(SandboxFailureException.Reason.POD_NOT_READY, "等待就绪失败"));
-        exits.put("转RUNNING被抢走", h -> when(h.mapper.transition(any(),
-            eq(SandboxStates.STARTING), eq(SandboxStates.RUNNING), anyString())).thenReturn(0));
-        exits.put("网关炸出Error", h -> h.gateway.failCreateError =
-            new NoClassDefFoundError("依赖不在镜像里"));
+    /**
+     * 一条退出 + 它允不允许"留下 RELEASING"。
+     *
+     * <p>{@code unknownOutcome} 就是 Ruling 41 的那把尺子：这一次调用能不能证明集群里没有 Pod 对象。
+     * 能（客户端没建起来 / API Server 明确回 4xx）→ 只许打终态；
+     * 不能（没有状态码、5xx、连接级、压根不是 SandboxFailureException 的东西，含 Error）→ 必须留 RELEASING，
+     * 而这时候"打上终态"反而是错的（会把可能还活着的容器从账上摘掉）。
+     *
+     * @param name           这条出口叫什么（失败信息里就是它）
+     * @param perturb        怎么把这一轮弄失败
+     * @param unknownOutcome 是不是"建 Pod 结果未知"那一档
+     */
+    private record Exit(String name, Consumer<Harness> perturb, boolean unknownOutcome) {
+    }
 
-        for (Map.Entry<String, Consumer<Harness>> exit : exits.entrySet()) {
+    /**
+     * 判据从"每条非 RUNNING 退出都打上终态"改成 Ruling 41 的两档：<b>终态，或（且只在情形 3）RELEASING</b>。
+     * 之所以要改：FAILED 是终态，会把这一行从 {@code sumActiveUsage} 里摘掉，
+     * 而"建 Pod 结果未知"那一刻容器可能真的还在节点上跑——账上看不见的容器才是 spec §3.3
+     * 要用 RELEASING + 对账堵的那个洞。留下来的 RELEASING 行仍计容量、且 {@code reuse} 拒绝交出，
+     * 所以那个 Agent 要等回收器（Task 14）收掉才能拿到新沙盒：这是 §3.3 明确接受的窗口。
+     */
+    @Test
+    void acquire的每一条非RUNNING退出要么打上终态要么留RELEASING() {
+        List<Exit> exits = List.of(
+            new Exit("镜像架构不合", h -> when(h.checker.check(anyString()))
+                .thenReturn(new ImageManifestChecker.Result(false, "ARCH_MISSING: 缺 linux/arm64")), false),
+            new Exit("集群挑不出", h -> when(h.clusterPool.pick(any(SandboxProfile.class)))
+                .thenThrow(ClusterExhaustedException.withoutEligibleCluster(List.of("orbstack 没启用"))), false),
+            new Exit("建Pod被明确拒4xx", h -> h.gateway.failCreate = new SandboxUnavailableException(
+                SandboxFailureException.Reason.POD_API_FAILURE, "/pods", 422, "资源不够"), false),
+            new Exit("建Pod时客户端没建起来", h -> h.gateway.failCreate = new SandboxUnavailableException(
+                SandboxFailureException.Reason.CLIENT_UNAVAILABLE, "客户端建不起来"), false),
+            new Exit("建Pod结果未知(无状态码)", h -> h.gateway.failCreate = new IllegalStateException("Socket timeout"),
+                true),
+            new Exit("建Pod结果未知(5xx)", h -> h.gateway.failCreate = new SandboxUnavailableException(
+                SandboxFailureException.Reason.API_SERVER_STATUS, "/pods", 503, "etcd 不可用"), true),
+            new Exit("网关炸出Error", h -> h.gateway.failCreateError = new NoClassDefFoundError("依赖不在镜像里"),
+                true),
+            new Exit("等就绪失败(Pod 确实存在)", h -> h.gateway.failReady =
+                new SandboxUnavailableException(SandboxFailureException.Reason.POD_NOT_READY, "等待就绪失败"), false),
+            new Exit("转STARTING被抢走", h -> when(h.mapper.transition(any(), eq(SandboxStates.RESERVED),
+                eq(SandboxStates.STARTING), anyString())).thenReturn(0), false),
+            new Exit("转RUNNING被抢走", h -> when(h.mapper.transition(any(), eq(SandboxStates.STARTING),
+                eq(SandboxStates.RUNNING), anyString())).thenReturn(0), false),
+            new Exit("建好之后顺延没落到行上", h -> when(h.mapper.renewExpiresAt(any(), any(LocalDateTime.class)))
+                .thenReturn(0), false));
+
+        for (Exit exit : exits) {
             Harness h = new Harness();
             when(h.mapper.selectActiveByAgent(3L)).thenReturn(null);
-            exit.getValue().accept(h);
+            exit.perturb().accept(h);
 
             Throwable thrown = catchThrowable(() -> h.lifecycle.acquire(3L, 1L, 7L));
-            assertThat(thrown).as(exit.getKey() + "：要么交出 RUNNING，要么抛沙箱级失败").isNotNull();
-            assertNoNonTerminalRowBehind(h.mapper);
+            assertThat(thrown).as(exit.name() + "：要么交出 RUNNING，要么抛沙箱级失败").isNotNull();
+            assertNoNonTerminalRowBehind(h.mapper, exit.unknownOutcome());
         }
     }
 

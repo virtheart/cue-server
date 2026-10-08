@@ -978,6 +978,44 @@ class Fabric8SandboxGatewayTest {
     }
 
     /**
+     * 复核 M3：{@code ；日志尾部=} 是<b>跨模块契约</b>，不是这句中文的措辞问题。
+     * 生命周期把它前面那句话原样落进 {@code cue_sandbox.stop_reason}（VARCHAR(512)，并按尾部截断，
+     * 见 {@code SandboxLifecycle} 的 {@code keepTail}），Task 15 与运维都照这个标记去取日志那一段；
+     * 而 {@code tailLogs} 这一层不会被再调一次（同一段塞两遍就挤不进列了）。
+     * 两条 {@code waitReady} 失败消息都要自带这个标记——改了措辞、或只在其中一条里有，这里就红。
+     */
+    @Test
+    void waitReady的两条失败消息都带上日志尾部标记() {
+        Fixture ready = new Fixture();
+        when(ready.pod.waitUntilReady(any(long.class), any(TimeUnit.class)))
+            .thenThrow(new KubernetesClientException("Wait timeout"));
+        stubLogTail(ready, "ImagePullBackOff: 镜像拉不下来");
+        SandboxUnavailableException notReady = catchThrowableOfType(
+            () -> new Fabric8SandboxGateway(c -> ready.client, new SandboxProperties())
+                .waitReady(cluster(), handle(), 5L), SandboxUnavailableException.class);
+        assertThat(notReady).isNotNull();
+        assertThat(notReady.getMessage()).endsWith("；日志尾部=ImagePullBackOff: 镜像拉不下来");
+
+        // 第二档：Pod ready 了但 /healthz 不达标。窗口给 0，第一轮就出结论，测试不陪它等 15 秒
+        Fixture healthz = new Fixture();
+        healthz.respond(503, "{\"ok\":false,\"detail\":\"agent 没起来\"}");
+        stubLogTail(healthz, "ModuleNotFoundError: No module named 'agent'");
+        SandboxUnavailableException probed = catchThrowableOfType(
+            () -> new Fabric8SandboxGateway(c -> healthz.client, new SandboxProperties(), 0L)
+                .waitReady(cluster(), handle(), 5L), SandboxUnavailableException.class);
+        assertThat(probed).isNotNull();
+        assertThat(probed.getMessage()).endsWith("；日志尾部=ModuleNotFoundError: No module named 'agent'");
+    }
+
+    /** 让 {@code pods().inNamespace(..).withName(..).tailingLines(60).getLog()} 交出这一行日志。 */
+    private static void stubLogTail(Fixture fixture, String log) {
+        io.fabric8.kubernetes.client.dsl.PrettyLoggable tailer =
+            mock(io.fabric8.kubernetes.client.dsl.PrettyLoggable.class);
+        when(fixture.pod.tailingLines(Fabric8SandboxGateway.LOG_TAIL_LINES)).thenReturn(tailer);
+        when(tailer.getLog()).thenReturn(log);
+    }
+
+    /**
      * 已经在两档之内的异常不许被二次包装：masterUrl/执行通道拿不到时是 {@code CLIENT_UNAVAILABLE}，
      * 让 {@code post(..)} 的 transport 分支再包一层就变成"连不上"——那是给运维的另一句结论。
      */

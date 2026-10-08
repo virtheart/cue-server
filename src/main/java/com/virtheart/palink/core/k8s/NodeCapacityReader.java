@@ -77,7 +77,7 @@ public class NodeCapacityReader {
      * 真去 list nodes 求和。失败以异常抛出去，由 {@link #read} 收——只有那里知道读的是哪个集群。
      *
      * @param client 集群客户端
-     * @return 容量；有 Ready 节点没带 allocatable 时返回 null（不拼部分总数）
+     * @return 容量；有 Ready 节点没带 allocatable（null <b>或空 map</b>）时返回 null（不拼部分总数）
      */
     private Allocatable load(KubernetesClient client) {
         long cpuMillis = 0L;
@@ -87,7 +87,10 @@ public class NodeCapacityReader {
                 continue;
             }
             Map<String, Quantity> allocatable = node.getStatus().getAllocatable();
-            if (allocatable == null) {
+            // 空 map 也算"没带"：fabric8 的 NodeStatus 把这个字段初始化成空 LinkedHashMap，
+            // 所以 API Server 压根没写 status.allocatable 时到这儿是 {}、不是 null——
+            // 只判 null 的话这一整条节点就被当成"贡献 0 毫核"，拼出来的半总数会被拿去判准入。
+            if (allocatable == null || allocatable.isEmpty()) {
                 return null;    // 有一半读不到就当整体读不到，别拼一个假的总数
             }
             cpuMillis += cpuMillis(allocatable.get("cpu"));

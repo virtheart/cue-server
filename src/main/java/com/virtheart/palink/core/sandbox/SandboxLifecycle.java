@@ -9,6 +9,7 @@ import com.virtheart.palink.entity.K8sCluster;
 import com.virtheart.palink.entity.Sandbox;
 import com.virtheart.palink.mapper.SandboxMapper;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Component;
 
@@ -22,24 +23,45 @@ import java.util.Objects;
  * <b>锁外建 Pod</b> → 等就绪 → RUNNING。RESERVED 先落库这一件事很关键：
  * 它是"额度已经计入但 Pod 还没起"的占位，建失败转 FAILED 后额度自然消失。
  *
+ * <p>建失败的收尾分<b>两档</b>（Ruling 41：spec §3.3 那句与 §6 那行的并集），判据不是"失败得有多响"
+ * 而是<b>这一次调用能不能证明集群里没有 Pod 对象</b>：
+ * <ul>
+ *   <li>证得出 → {@code FAILED}：客户端根本没建起来（一个字节都没发出去），或 API Server 明确回 4xx
+ *       （请求被处理过并被拒了，那就是没有）。额度立刻还回来。</li>
+ *   <li>证不出来 → {@code RELEASING}：没有状态码、5xx、连接级、或者压根不是一个
+ *       {@code SandboxFailureException}（含 {@code Error}——{@code NoClassDefFoundError}
+ *       完全可能落在响应反序列化那一侧，而 Pod 已经建出来了）。这时候打 FAILED 是错的：
+ *       FAILED 是终态，会把这一行从 {@code sumActiveUsage} 里摘掉，于是"可能还活着的容器"
+ *       在账上彻底看不见，而 Agent 转身就能再订一个沙盒。留下 RELEASING 这一行非终态，
+ *       回收器（Task 14）才能按 {@code pod_name} 把它对上号；本层同时尽力删一次
+ *       （名字是 {@code reserve()} 在建 Pod 之前写进那一行的，没有句柄也知道删谁）。</li>
+ * </ul>
+ * <b>这一档的代价必须写在这儿而不是藏起来</b>：RELEASING 行仍然计入集群余量，而
+ * {@code reuse} 拒绝交出非 RUNNING 的行——所以那个 Agent 在回收器收掉它之前拿不到沙盒。
+ * 这是 spec §3.3 明确接受的窗口（"宁可等一轮，不可账上少一个容器"）。
+ *
  * <p>建 Pod 失败/超时<b>不换集群重试</b>：一次超时可能在两个集群各留下一个容器，
  * 而我们没有任何办法把它们对上号。
  *
  * <p><b>这一层对外只有两种结局</b>：交出一条 RUNNING 的沙盒，或者抛出
- * {@link SandboxUnavailableException}。抛出去之前，插过的那一行一定被打上 FAILED——
- * 这不是收尾的礼节而是 {@code uk_agent_active} 本身：一条非终态行留着，这个 Agent 以后每次
- * {@code acquire} 都会撞上"已经有一条活沙盒"，而那行没人负责收（{@link #settleFailed} 里连
- * {@code markTerminal} 自己失败都要单独记一条 ERROR，因为它意味着这个 Agent 被卡死了）。
+ * {@link SandboxUnavailableException}（裸的 {@code DataAccessException} 也归到这一档，
+ * cause 留在原处）。抛出去之前，插过的那一行一定已经被打上终态、
+ * 或在"建 Pod 结果未知"那一档被转成了 {@code RELEASING}——这不是收尾的礼节而是
+ * {@code uk_agent_active} 本身：一条没人认领的行留着，这个 Agent 以后每次 {@code acquire}
+ * 都会撞上"已经有一条活沙盒"（{@link #settleFailed} 与 {@link #settleReleasing} 里连
+ * 写库自己失败都要单独记一条 ERROR，因为那意味着这个 Agent 被卡死了）。
  *
  * <p><b>状态迁移全部走带前置条件的 {@code transition(id, from, to, …)}</b>，返回 0 就是
  * "被并发改走了"（回收器或另一个请求），当场不接管。{@code renewExpiresAt} 与
- * {@code markTerminal} 收的都是 {@code active_flag = 1}，返回值同样是"这行还归我管吗"。
+ * {@code markTerminal} 收的都是 {@code active_flag = 1}，返回值同样是"这行还归我管吗"——
+ * 返回 0 时<b>不</b>把内存里那份改成 {@code RELEASED}/{@code FAILED}：Task 15 会跨调用持有这个对象，
+ * 而 {@code requireRunning} 读的就是内存状态，说它是终态等于让它继续往一条不归我们管的行上发命令。
  * 这一层不加分布式锁：真正的仲裁者是数据库那一条唯一键。
  *
  * <p><b>执行面不改档</b>：{@code exec}/{@code readFile} 等一律原样抛出网关的那两档异常——
  * 4xx（{@link SandboxInstructionException}）是这条指令的问题，喂回模型；
  * 5xx/连接级（{@link SandboxUnavailableException}）是这个沙箱的问题。
- * 生命周期在执行路径上<b>不</b>把前者读成沙盒死亡，也不在没对账之前把后者判死：
+ * 生命周期在执行路径上<b>不</b>把前者读成沙盒死亡，也不在没对账之前把后者判死或重建：
  * 一个 404 完全可能来自 RBAC 没给 {@code pods/proxy}（表现成"每个沙箱都死了"），
  * 认定"这个 Pod 真没了"是 Task 14 对账的活儿。
  */
@@ -50,16 +72,24 @@ public class SandboxLifecycle {
     /** {@code cue_sandbox.stop_reason} 是 VARCHAR(512)，留 12 个字符余量（超长由 MySQL 直接拒）。 */
     private static final int STOP_REASON_LIMIT = 500;
 
+    /** 截断时用来标"中间被切掉了"的那一位；它占预算，所以要先算进 {@link #STOP_REASON_LIMIT}。 */
+    private static final String ELLIPSIS = "…";
+
     /**
      * waitReady 的秒数之外必须另算的那一段。
      *
      * <p>{@code Fabric8SandboxGateway.waitReady} 的 {@code timeoutSeconds} 只管"等 Pod ready"那一段；
-     * ready 之后还有一段 {@code HEALTHZ_WINDOW_SECONDS}（15 秒，按墙钟）的 {@code /healthz} 收敛窗口，
-     * 而窗口里最后一轮请求自身还要等 {@code HEALTHZ_WAIT_SECONDS}（5 秒）。
-     * 所以一次 STARTING 的墙上时间最坏是"配置值 + 约 20 秒"，<b>不是</b>配置值本身：
+     * ready 之后还有一段 {@code HEALTHZ_WINDOW_SECONDS}（按墙钟的 {@code /healthz} 收敛窗口），
+     * 而窗口里最后一轮请求自身还要等 {@code HEALTHZ_WAIT_SECONDS}。
+     * 所以一次 STARTING 的墙上时间最坏是"配置值 + 那两段之和"，<b>不是</b>配置值本身：
      * 这一层的建沙盒预算按这个数说，{@code acquire} 交出去的时间下界也由它定。
+     *
+     * <p>这两个常量归网关（同包、package-private），这儿<b>不抄数字</b>：抄成字面量 20 的话，
+     * 网关把窗口调大而这里的预算没跟着动，回收器就会在还在等 /healthz 的那一轮把行收成 LOST，
+     * 而测试对 TTL 的断言（1800 秒那一档）对两种写法都绿——漂移是静默的（复核 M5）。
      */
-    private static final long READY_SLACK_SECONDS = 20L;
+    private static final long READY_SLACK_SECONDS =
+        Fabric8SandboxGateway.HEALTHZ_WINDOW_SECONDS + Fabric8SandboxGateway.HEALTHZ_WAIT_SECONDS;
 
     private final SandboxMapper sandboxMapper;
 
@@ -95,11 +125,15 @@ public class SandboxLifecycle {
     /**
      * 取本 Agent 的沙盒：有则复用，无则建。
      *
+     * <p>对外只有这一档异常：账本写不进去（{@code DataAccessException}）也归到
+     * {@link SandboxUnavailableException} 里、cause 原样留住（复核 M6），
+     * 因为工具面（Task 15）只 catch {@code SandboxFailureException} 那一族。
+     *
      * @param agentId 归属 Agent
      * @param userId  归属用户（跨用户拒绝；与 Agent 的归属一致才放行）
-     * @param taskId  本次任务，写进行里便于追溯
+     * @param taskId  本次任务，写进行里便于追溯（Task 7 的队列交下来的，恒为非 null）
      * @return RUNNING 状态的沙盒行
-     * @throws SandboxUnavailableException 集群不足、镜像架构不合、建 Pod 或等就绪失败、
+     * @throws SandboxUnavailableException 集群不足、镜像架构不合、建 Pod 或等就绪失败、账本写不进去、
      *                                     或这一行的状态被并发改走（本次不接管）
      */
     public Sandbox acquire(Long agentId, Long userId, Long taskId) {
@@ -206,8 +240,16 @@ public class SandboxLifecycle {
      * 停掉沙盒：RELEASING → 删 Pod → RELEASED。成功、失败、超时都走这里（spec §3.3"任务结束即停"）。
      *
      * <p>先打 RELEASING 再删：中途死掉时回收器看见的是"正在停"而不是一条还在跑的行。
-     * 删 Pod 失败不掩盖也不外抛——这个方法跑在调用方的 {@code finally} 里，
-     * 从那儿抛出去会把真正失败的原因顶掉；剩下的交给兜底回收器。
+     *
+     * <p>这个方法跑在调用方的 {@code finally} 里，因此<b>四条写一个都不许外抛</b>（Ruling 40）：
+     * {@code transition}、{@code deletePod}、{@code markTerminal} 各自就地 catch 住记日志——
+     * 顶掉真正的失败原因比留下一条没收干净的行更糟。前两条（迁移与删除）失败只记 warn：
+     * 库里那一行要么已被并发改走、要么交给回收器收；{@code markTerminal} 失败记 <b>ERROR</b>，
+     * 因为那一行此时<b>还留在非终态里占住 {@code uk_agent_active}</b>，只有回收器能放它走。
+     *
+     * <p>{@code markTerminal} 返回 0 是"这行已经不归我管"（类注释里的读法），此时内存里那份
+     * <b>不</b>改成 {@code RELEASED}：Task 15 会拿着这一行跨调用继续用，而 {@code requireRunning}
+     * 读的就是内存状态——把它说成已释放等于让它往一条别人正在收的行上发命令（复核 M4）。
      *
      * <p>幂等：已经终态的行直接返回（重复调用、从 finally 再走一次都是常态）；
      * K8s 的 delete 本身对"Pod 本来就不在"不报错，所以这里不先问 {@code podGone}
@@ -220,22 +262,46 @@ public class SandboxLifecycle {
         if (SandboxStates.isTerminal(sandbox.getState())) {
             return;
         }
-        String stopReason = truncate(reason);
-        int moved = sandboxMapper.transition(sandbox.getId(), sandbox.getState(),
-            SandboxStates.RELEASING, stopReason);
-        if (moved == 0) {
-            // 状态被并发改走（多半是回收器已经把它收成 LOST）。删除与打终态两边都是幂等的，
-            // 继续走一遍只会更干净；这里只记一行，让对账能看出这次是"抢输了的那一方"。
-            log.warn("沙盒 {} 状态被并发改走（期望 {}），仍按幂等收尾", sandbox.getId(), sandbox.getState());
+        String stopReason = truncate(Objects.toString(reason, ""));
+        try {
+            int moved = sandboxMapper.transition(sandbox.getId(), sandbox.getState(),
+                SandboxStates.RELEASING, stopReason);
+            if (moved == 0) {
+                // 状态被并发改走（多半是回收器已经把它收成 LOST）。删除与打终态两边都是幂等的，
+                // 继续走一遍只会更干净；这里只记一行，让对账能看出这次是"抢输了的那一方"。
+                log.warn("沙盒 {} 状态被并发改走（期望 {}），仍按幂等收尾", sandbox.getId(), sandbox.getState());
+            } else {
+                sandbox.setState(SandboxStates.RELEASING);
+            }
         }
-        sandbox.setState(SandboxStates.RELEASING);
+        catch (RuntimeException ex) {
+            // Ruling 40：这一条写失败也不许从调用方的 finally 里逃出去。没打上 RELEASING 就不要
+            // 在内存里假装打上了（那一行还是 RUNNING，而回收器照 expires_at 收它，行为是对的）。
+            log.warn("沙盒 {} 没能转成 RELEASING（库里那行仍按 {} 计），仍继续删 Pod", sandbox.getId(),
+                sandbox.getState(), ex);
+        }
         try {
             gateway.deletePod(clusterOf(sandbox), handle(sandbox));
         }
         catch (RuntimeException ex) {
             log.warn("删 Pod 失败，交给兜底回收 id={} pod={}", sandbox.getId(), sandbox.getPodName(), ex);
         }
-        sandboxMapper.markTerminal(sandbox.getId(), SandboxStates.RELEASED, stopReason);
+        int settled;
+        try {
+            settled = sandboxMapper.markTerminal(sandbox.getId(), SandboxStates.RELEASED, stopReason);
+        }
+        catch (RuntimeException ex) {
+            // 这一档是本方法唯一真正糟糕的出口：行还活着、Pod 已经删了（或没删成），
+            // 而 uk_agent_active 还被它占着——只有回收器能放这个 Agent 走，所以必须记 ERROR。
+            log.error("沙盒 {} 没能打上 RELEASED：这一行还留在非终态里占住 uk_agent_active，"
+                + "Agent {} 会被卡到兜底回收为止", sandbox.getId(), sandbox.getAgentId(), ex);
+            return;
+        }
+        if (settled == 0) {
+            log.warn("沙盒 {} 的 markTerminal 影响 0 行：那一行已经不归本层管（多半已被回收器收走），"
+                + "内存里不改成 RELEASED", sandbox.getId());
+            return;
+        }
         sandbox.setState(SandboxStates.RELEASED);
     }
 
@@ -261,15 +327,34 @@ public class SandboxLifecycle {
                 + " 已被并发改走（回收器或另一个请求），本次不复用；请稍后重试");
         }
         existing.setTaskId(taskId);
-        sandboxMapper.updateById(taskIdPatch(existing));
+        try {
+            sandboxMapper.updateById(taskIdPatch(existing));
+        }
+        catch (DataAccessException ex) {
+            // 复核 M6：对外说的是"交出 RUNNING 或抛 SandboxUnavailableException"，而这一趟除了状态
+            // 还会因为别的写不进去（连接断了、锁等待超时）。裸的 MyBatis/Spring 异常逃出去，
+            // 工具面（Task 15）那一句 catch (SandboxFailureException) 就接不住。
+            // 行本身好好的（RUNNING、归这个 Agent），只是 task_id 没写上，所以这里【不】markTerminal。
+            throw new SandboxUnavailableException("沙盒 " + existing.getId() + " 的 task_id 没能写进账本："
+                + ex.getMessage(), ex);
+        }
         return existing;
     }
 
-    /** RESERVED → STARTING → RUNNING；任何异常都把行标 FAILED，让 1:1 额度立刻释放。 */
+    /**
+     * RESERVED → STARTING → RUNNING；任何异常按 Ruling 41 分两档收尾（{@code FAILED} 或 {@code RELEASING}），
+     * 1:1 不空转。
+     *
+     * <p>{@code createSent} 不是多余的布尔：它是"我们有没有可能已经把请求发出去了"这条界线。
+     * 界线之前失败（迁移没抢到、补丁写不进）根本还没有 Pod 这回事，一律 FAILED；
+     * 界线之后才轮到 {@link #canProvePodAbsent} 判"能不能确定集群里没有那个对象"。
+     */
     private Sandbox start(Sandbox sandbox, K8sCluster cluster) {
         SandboxHandle handle = null;
+        boolean createSent = false;
         try {
             requireTransition(sandbox, SandboxStates.RESERVED, SandboxStates.STARTING);
+            createSent = true;
             handle = gateway.createPod(cluster, sandbox);
             sandbox.setPodUid(handle.podUid());
             // uid 必须落库：对账（Task 14）认出"同名但不是同一个 Pod"靠的就是这一列，
@@ -286,14 +371,59 @@ public class SandboxLifecycle {
             return sandbox;
         }
         catch (RuntimeException ex) {
-            throw new SandboxUnavailableException(settleFailed(sandbox, handle, ex), ex);
+            throw new SandboxUnavailableException(settleBuildFailure(sandbox, handle, createSent, ex), ex);
         }
         catch (Error ex) {
             // 与 Task 9 的 AgentRunner 同一口径：Error 也必须把行收掉再原样抛出去。
             // 少这一步的话 NoClassDefFoundError 会把行留在 STARTING，而 uk_agent_active 从此卡死这个 Agent
-            settleFailed(sandbox, handle, ex);
+            settleBuildFailure(sandbox, handle, createSent, ex);
             throw ex;
         }
+    }
+
+    /**
+     * 建沙盒失败的收尾分派（Ruling 41）：判据是"这一次调用能不能证明集群里没有 Pod 对象"。
+     *
+     * <p>{@code handle != null} 时 Pod 是<b>确实存在</b>的（createPod 返回过句柄），走 FAILED 并删掉它；
+     * {@code handle == null} 而请求可能已经发出去时，只有 {@link #canProvePodAbsent} 为真才敢走 FAILED，
+     * 否则走 {@link #settleReleasing} 留下非终态钩子。
+     *
+     * @param sandbox    已经插进去的那一行
+     * @param handle     createPod 交回来的句柄；没交回来时为 null
+     * @param createSent 请求有没有可能已经发出去（{@code RESERVED→STARTING} 之后就是 true）
+     * @param ex         失败原因
+     * @return 落进 stop_reason 的那句话（也用作抛出异常的消息）
+     */
+    private String settleBuildFailure(Sandbox sandbox, SandboxHandle handle, boolean createSent, Throwable ex) {
+        if (createSent && handle == null && !canProvePodAbsent(ex)) {
+            return settleReleasing(sandbox, ex);
+        }
+        return settleFailed(sandbox, handle, ex);
+    }
+
+    /**
+     * 能不能由这一次调用的返回值断定集群里没有那个 Pod 对象。<b>只有</b>两种能：
+     * <ul>
+     *   <li>{@link SandboxFailureException.Reason#CLIENT_UNAVAILABLE}：客户端就没建起来，一个字节都没发出去；</li>
+     *   <li>API Server 明确回 4xx（{@code httpStatus()} 在 400..499）：请求被处理过并被拒了，
+     *       那就是"没有 Pod"（403 RBAC、422 规格不合法都属于这一档）。</li>
+     * </ul>
+     * 其余一律算未知：没有状态码（{@code NO_HTTP_STATUS}）、5xx（API Server 自己倒了，
+     * 它可能已经把对象写进 etcd 才回 503）、连接级失败，以及压根不是 {@code SandboxFailureException}
+     * 的东西——含 {@code Error}，因为 {@code NoClassDefFoundError} 完全可能发生在响应反序列化那一侧。
+     *
+     * <p>判的是结构化字段（{@code reason()}/{@code httpStatus()}），不是消息字串：
+     * 网关那句里写不写"422"跟这一趟到底确不确定没有关系。
+     */
+    private static boolean canProvePodAbsent(Throwable ex) {
+        if (!(ex instanceof SandboxFailureException failure)) {
+            return false;
+        }
+        if (failure.reason() == SandboxFailureException.Reason.CLIENT_UNAVAILABLE) {
+            return true;
+        }
+        int status = failure.httpStatus();
+        return status >= 400 && status <= 499;
     }
 
     /**
@@ -331,11 +461,18 @@ public class SandboxLifecycle {
             // 它现在归赢的那一方管，交给调用方稍后再来。
             throw new SandboxUnavailableException("Agent " + agentId + " 的沙盒刚被并发占位，本次不接管", ex);
         }
+        catch (DataAccessException ex) {
+            // 复核 M6：同一趟写还可能因为别的原因失败（连接断了、值超出列宽）。那一行根本没插进去，
+            // 所以这里既不 markTerminal（没有"我们收掉的行"这回事）也不建 Pod，只把异常归到沙箱级，
+            // cause 留在原处让日志与 Task 15 的分档都能查到根因。
+            throw new SandboxUnavailableException("Agent " + agentId + " 的沙盒占位没能落库：" + ex.getMessage(), ex);
+        }
         return sandbox;
     }
 
     /**
-     * 建沙盒失败的收尾：打 FAILED、把已经建出来的半成品 Pod 删掉、拼出可落 stop_reason 的那句话。
+     * "能确定没有 Pod"那一档的收尾（Ruling 41 情形 1/2/4）：打 FAILED、把已经建出来的半成品 Pod 删掉、
+     * 拼出可落 stop_reason 的那句话。
      *
      * <p>顺序是先记账本再删容器：账本才是分配器，早一秒把额度还回去，这个 Agent 就早一秒能重试；
      * 删除失败只影响节点上的实际占用，而那个 Pod 带着 {@code activeDeadlineSeconds}，最终自己会没。
@@ -346,15 +483,24 @@ public class SandboxLifecycle {
      * @return 落进 stop_reason 的那句话（也用作抛出异常的消息）
      */
     private String settleFailed(Sandbox sandbox, SandboxHandle handle, Throwable ex) {
-        String reason = truncate("建沙盒失败：" + describe(ex));
+        String reason = buildFailureReason(ex);
+        int settled;
         try {
-            sandboxMapper.markTerminal(sandbox.getId(), SandboxStates.FAILED, reason);
+            settled = sandboxMapper.markTerminal(sandbox.getId(), SandboxStates.FAILED, reason);
         }
         catch (RuntimeException exWhile) {
+            // Ruling 40：这里也一样——本层的失败出口不许变成"行还留在非终态里而只有日志能证明我们试过"
             log.error("沙盒 {} 没能打上 FAILED：这一行还留在非终态里占住 uk_agent_active，"
                 + "Agent {} 会被卡到兜底回收为止", sandbox.getId(), sandbox.getAgentId(), exWhile);
+            settled = 0;
         }
-        sandbox.setState(SandboxStates.FAILED);
+        if (settled == 0) {
+            // 库里那一行已经不归本层管（或压根没打上），内存里就说成 FAILED 是让下一个拿着这行的人信一句假话
+            log.warn("沙盒 {} 的 markTerminal 影响 0 行：那一行已经不归本层管（被回收器或并发的另一方改走了），"
+                + "内存里不改成 FAILED", sandbox.getId());
+        } else {
+            sandbox.setState(SandboxStates.FAILED);
+        }
         if (handle != null) {
             // 行已经终态就不再计容量，而容器还在吃节点：账上看不见它，只有对账能看见，
             // 所以对账之前先自己收掉。删除本身幂等，失败只记日志。
@@ -368,6 +514,66 @@ public class SandboxLifecycle {
         }
         log.warn("沙盒建立失败 agent={} pod={}", sandbox.getAgentId(), sandbox.getPodName(), ex);
         return reason;
+    }
+
+    /**
+     * "建 Pod 结果未知"那一档的收尾（Ruling 41 情形 3）：转 {@code RELEASING} 留下非终态钩子，
+     * 并按行自己的 {@code namespace}/{@code pod_name} 尽力删一次。
+     *
+     * <p>为什么不 {@code markTerminal}：FAILED 一打，这一行就从 {@code sumActiveUsage} 里摘掉
+     * （{@code active_flag} 变了），而那个容器可能真的还在节点上跑——账上看不见的占用比多等一轮更糟，
+     * 因为下一次 {@code acquire} 会照"还有余量"挑同一个集群，于是两条容器挤在同一份额度上。
+     *
+     * <p>删除为什么还有意义：{@code createPod} 没交出句柄，但 pod 名字是 {@code reserve()} 在建 Pod
+     * <b>之前</b>就写进那一行的，K8s 的 delete 按名字幂等——能删掉就把真实占用还回去，删不掉也只记 warn
+     * （那一行已经是 RELEASING，回收器按 pod_name 认得它）。
+     *
+     * <p>用的还是既有那条 {@code transition(id, from, RELEASING, reason)}，不新增 SQL：
+     * 迁移表里"任一非终态 → RELEASING"本来就是停这一路的边。
+     *
+     * @param sandbox 已经插进去的那一行
+     * @param ex      失败原因
+     * @return 落进 stop_reason 的那句话（也用作抛出异常的消息）
+     */
+    private String settleReleasing(Sandbox sandbox, Throwable ex) {
+        String reason = buildFailureReason(ex);
+        try {
+            int moved = sandboxMapper.transition(sandbox.getId(), sandbox.getState(),
+                SandboxStates.RELEASING, reason);
+            if (moved == 0) {
+                log.warn("沙盒 {} 没能转成 RELEASING（0 行：那一行已经不归本层管）", sandbox.getId());
+            } else {
+                sandbox.setState(SandboxStates.RELEASING);
+            }
+        }
+        catch (RuntimeException exWhile) {
+            // 这一档比 FAILED 温和：那一行还留在非终态里，而回收器收的正是非终态行——
+            // 它按 expires_at 与 pod_name 就能把这件事对上，只是要等一轮。
+            log.error("沙盒 {} 没能转成 RELEASING：建 Pod 结果未知而账本又写不进去，"
+                + "只能交给兜底回收按 pod_name 对账 id={} pod={}", sandbox.getId(),
+                sandbox.getAgentId(), sandbox.getPodName(), exWhile);
+        }
+        try {
+            gateway.deletePod(clusterOf(sandbox), handle(sandbox));
+        }
+        catch (RuntimeException exWhile) {
+            log.warn("按 pod_name 删那个可能存在的半成品 Pod 失败，交给兜底回收 id={} pod={}",
+                sandbox.getId(), sandbox.getPodName(), exWhile);
+        }
+        log.warn("建 Pod 结果未知（证明不了没有 Pod），行留 RELEASING 交对账 agent={} pod={}",
+            sandbox.getAgentId(), sandbox.getPodName(), ex);
+        return reason;
+    }
+
+    /**
+     * 建沙盒失败那句 {@code stop_reason}：固定前缀 + <b>留尾</b>的正文（复核 M2）。
+     *
+     * <p>前缀"建沙盒失败："是这句话的身份（这一列还装着 {@code release} 的正常停止原因），不能跟着被切；
+     * 而正文的<b>尾部</b>才是 spec §6 点名要的那段日志——网关两条失败消息都以 {@code ；日志尾部=} 收尾，
+     * 整句可以到 ~900 字符，按头截断恰好把那段切掉，留下的全是要了就没用的前半句。
+     */
+    private static String buildFailureReason(Throwable ex) {
+        return keepTail("建沙盒失败：", describe(ex));
     }
 
     /** 带前置条件的迁移；返回 0 就是被并发改走，当场拒绝接管。 */
@@ -497,8 +703,28 @@ public class SandboxLifecycle {
         return StrUtil.isBlank(ex.getMessage()) ? ex.toString() : ex.getMessage();
     }
 
+    /** 停止原因：这一列只收 500 字符，而调用方给的句子多半是"任务结束"这类短话，按头截够用。 */
     private static String truncate(String text) {
         return StrUtil.maxLength(Objects.toString(text, ""), STOP_REASON_LIMIT);
+    }
+
+    /**
+     * 留尾截断：固定前缀整个保住，正文按<b>尾部</b>保住（复核 M2）。
+     *
+     * <p>{@code StrUtil.maxLength} 是留头的，用它截建失败那句话就等于每次都在切掉
+     * spec §6 要的那段日志。这里改成"前缀 + 省略号 + 正文最后那一段"，总长仍不超过列宽。
+     */
+    private static String keepTail(String prefix, String body) {
+        String head = Objects.toString(prefix, "");
+        String text = head + Objects.toString(body, "");
+        if (text.length() <= STOP_REASON_LIMIT) {
+            return text;
+        }
+        int tailBudget = STOP_REASON_LIMIT - head.length() - ELLIPSIS.length();
+        if (tailBudget <= 0) {
+            return truncate(text);      // 前缀自己就把列占满了：退回留头，至少那句话还在
+        }
+        return head + ELLIPSIS + body.substring(body.length() - tailBudget);
     }
 
     /** 集群到集群行的口子：账本只存 conn_code，执行时要还原成整行。 */
