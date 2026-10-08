@@ -69,7 +69,8 @@ class TaskPollerSchedulingTest {
         SandboxConstraintTest.class,
         SandboxLiveTest.class,
         K8sClusterRegisterTest.class,
-        AvatarBackfillTest.class);
+        AvatarBackfillTest.class,
+        RealtimeLiveTest.class);
 
     private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{([^:}]+)");
 
