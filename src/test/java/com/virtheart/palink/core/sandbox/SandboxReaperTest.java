@@ -217,6 +217,12 @@ class SandboxReaperTest {
         verify(mapper, never()).markTerminal(any(), anyString(), anyString());
     }
 
+    /**
+     * 账上 RUNNING 而集群里没了 → LOST，且<b>那句结论必须带上 {@code pod_uid}</b>：
+     * spec §6 说的就是"按 {@code pod_uid} 对账"，而 Ruling 46 的三条判据里有两条（同名换对象、
+     * phase 已终态）光看行是问不出来的——日志与 stop_reason 里没有这个数，运维就没法把"回收器说我那
+     * 一个没了"和集群里留下的那个同名对象对上号，这条 LOST 也就成了不可核对的一句话。
+     */
     @Test
     void 账上RUNNING但集群里已经没了的标LOST() {
         gateway.gone = true;       // podGone 返回 true 才是"没了"
@@ -226,7 +232,12 @@ class SandboxReaperTest {
         reaper.sweep();
 
         assertThat(gateway.calls).contains("gone:sbx-a3-s5");
-        verify(mapper).markTerminal(eq(5L), eq(SandboxStates.LOST), contains("不在集群里"));
+        ArgumentCaptor<String> reason = ArgumentCaptor.forClass(String.class);
+        verify(mapper).markTerminal(eq(5L), eq(SandboxStates.LOST), reason.capture());
+        assertThat(reason.getValue())
+            .contains("不在集群里")
+            .as("对账的结论要能回指到集群里那一个对象")
+            .contains("pod_uid=uid-5");
     }
 
     @Test
