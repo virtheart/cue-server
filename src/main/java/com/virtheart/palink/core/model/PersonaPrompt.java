@@ -18,8 +18,14 @@ import java.util.List;
  */
 public final class PersonaPrompt {
 
-    /** 工具名写死在这里，与 {@code PersonaTools} 的 {@code @Tool(name = ...)} 必须一致（测试钉住）。 */
-    static final String CONTRACT = "以上字段存在你的档案里，不在你的记忆里；要改它们只能调用 "
+    /**
+     * 工具名写死在这里，与 {@code PersonaTools} 的 {@code @Tool(name = ...)} 必须一致（测试钉住）。
+     *
+     * <p>公共的唯一理由：这句契约与权限表上的 ASK 键 {@code AgentPermissions.PERSONA_TOOL}
+     * 是同一个工具名的两份书写，{@code AgentPermissionsTest} 要跨包对查它们——
+     * 一边改名等于"提示词让模型去调一个没被门控的工具"，而这件事静默不可观察。
+     */
+    public static final String CONTRACT = "以上字段存在你的档案里，不在你的记忆里；要改它们只能调用 "
         + "agent_update_persona 提议、由用户确认。不要凭印象回答这几项，也不要说“我记住了”。";
 
     private PersonaPrompt() {

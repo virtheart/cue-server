@@ -2,6 +2,7 @@ package com.virtheart.palink.core.model;
 
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.virtheart.palink.core.agent.AgentPermissions;
 import com.virtheart.palink.core.agent.AgentRunner;
 import com.virtheart.palink.core.agent.SandboxCallContext;
 import com.virtheart.palink.core.agent.SandboxToolFactory;
@@ -171,6 +172,16 @@ public class AgentReplyService implements AgentRunner {
             .toolkit(toolkit)
             .maxIters(MAX_TOOL_ITERS)
             .defaultSessionId(task.getConversationId())
+            // 权限表每个任务带同一张，且两条路各自都成立：
+            // ①普通回合——上面那次 stateStore.delete 已经清空这一格，store 里读不到状态，框架才拿
+            //   builder 给的这份 permissionContext 造 fresh state（ReActAgent.freshState:448-468），
+            //   所以这张表每轮都是权威。
+            // ②恢复回合（Task 9，不清状态）——加载出来的 AgentState.permission_context 会顶掉 builder
+            //   的值（loadOrCreateAgentStateForSlot:432-436 命中即返回持久态，引擎用的是
+            //   loaded.getPermissionContext()，:687），于是它沿用挂起那一轮存进库里的同一张表。
+            // 因此规则要首次就写全：漏一条 ALLOW，沙盒工具在默认 ASK（PermissionEngine:198-201）下
+            // 会挂起等一张还没有的卡片，而这张表一旦落库，恢复回合就一直是库里那份。
+            .permissionContext(AgentPermissions.forTask())
             // 同一个单例：HITL 挂起时框架把 ASKING 态写进这里，几分钟后另一个任务从同一 key 读回
             // （键是 userId + sessionId，见 defaultSessionId 与 RuntimeContext）。
             .stateStore(stateStore)
