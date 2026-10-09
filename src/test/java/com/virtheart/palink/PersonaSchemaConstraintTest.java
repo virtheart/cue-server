@@ -11,31 +11,57 @@ import org.springframework.dao.DuplicateKeyException;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * V3 的三张改动在真实 MySQL 上过一遍：列的默认值与可空性、两个唯一键、状态前置条件的 UPDATE。
+ * V3 的三处改动在真实 MySQL 上过一遍：{@code cue_agent} 四列不写时落成什么、
+ * {@code cue_pending_confirm} 的三条索引各自覆盖哪些列、{@code uk_tool_call} 的幂等、
+ * 状态那条前置 UPDATE（PENDING 与 deleted=0 两个条件）、{@code agentscope_sessions} 的
+ * {@code version} 列与三列主键。
  *
- * <p><b>跑法</b>：
+ * <p><b>跑法</b>（手动执行；连一次性容器，跑完就删，不连 {@code .env} 指向的开发库）：
  * <pre>
  * cd CueServer
  * set -a; . ./.env; set +a
- * mvn -q -Dtest=PersonaSchemaConstraintTest -Dpalink.persona.live=true test
+ * docker run -d --name persona-probe -p 127.0.0.1:3399:3306 \
+ *   -e MYSQL_ROOT_PASSWORD="$MYSQL_ROOT_PASSWORD" -e MYSQL_DATABASE=cue \
+ *   -e MYSQL_USER="$MYSQL_USER" -e MYSQL_PASSWORD="$MYSQL_PASSWORD" mysql:8.0
+ * until docker exec persona-probe mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" -e "SELECT 1" &gt;/dev/null 2&gt;&amp;1; do sleep 2; done
+ * mvn -q -Dtest=PersonaSchemaConstraintTest -Dpalink.persona.live=true \
+ *   -Dspring.datasource.url="jdbc:mysql://127.0.0.1:3399/cue?useSSL=false&amp;allowPublicKeyRetrieval=true" test
+ * docker rm -f persona-probe
  * </pre>
+ * 本类会物理删行（{@code cue_agent}、{@code cue_pending_confirm} 都删），所以别把它指向有真实数据的库：
+ * {@code -Dpalink.test.persona-user-id} 只是给行打个标，删除按记下的 id 走、与它无关，
+ * 但拿真用户的号段去跑这条命令没有任何必要。不带 {@code -Dpalink.persona.live=true} 时整类 SKIPPED。
  *
  * <p><b>它证明什么</b>（单测证明不了的）：{@code gender} 的默认值真是 'UNKNOWN' 而不是空串、
- * {@code age} 允许 NULL 而 {@code likes} 不允许、{@code uk_tool_call} 第二次插真的报 1062、
+ * {@code age} 与 {@code persona} 默认落成 NULL 而 {@code likes} 落成空串、
+ * {@code uk_tool_call} 第二次插真的撞唯一键、{@code cue_pending_confirm} 三条索引的列序就是那三问各要的那份、
  * {@code agentscope_sessions} 的 {@code version} 列真的存在（缺了它 AgentScope 会在启动里
- * ALTER 我们的表）、{@code toTerminal} 对非 PENDING 行真的返回 0。
+ * ALTER 我们的表）、{@code toTerminal} 对已非 PENDING 的行与 {@code deleted=1} 的行都真的返回 0。
  *
- * <p><b>它碰什么</b>：只写自己种的行（专用 {@code user_id} 落在 9201 段位，{@code @AfterEach}
- * 按记下的 id 物理删净）。cue_agent 只读不改。
+ * <p><b>它不证明什么</b>：列类型（VARCHAR(8) / SMALLINT UNSIGNED）、四列的列序、
+ * {@code gender}/{@code likes} 拒不拒 NULL——这些是 V3 里读得出的字面，复核时照原文对眼即可；
+ * 把它们写成 INFORMATION_SCHEMA 断言只是把 DDL 抄第二遍，改一列还得同步改测试。
+ *
+ * <p><b>它碰什么</b>：写 {@code cue_agent}（INSERT 一行探针）和 {@code cue_pending_confirm}
+ * （INSERT 若干行），两张表都是又插又删。删只按 INSERT 后记下的 id（{@code cue_agent} 走裸 JDBC 的
+ * {@code getGeneratedKeys()}，{@code cue_pending_confirm} 走 mapper 回填的 id），{@code @AfterEach}
+ * 物理删净；{@code cue_agent} 带 {@code @TableLogic}，走 mapper 会落成 {@code deleted=1} 的残行，所以用裸 JDBC。
+ * WHERE 里只有 id，按 {@code user_id} 整段删的口径已经去掉——那个号段后续任务的门控测试也在种行。
  */
 @SpringBootTest(properties = {
     "palink.sandbox.poll-initial-delay-ms=86400000",
@@ -53,60 +79,93 @@ class PersonaSchemaConstraintTest {
     @Autowired
     private PendingConfirmMapper pendingMapper;
 
+    /** 本类 INSERT 的 cue_pending_confirm 行 id；cleanUp 只按它删。 */
     private final List<Long> insertedIds = new ArrayList<>();
 
+    /** 本类 INSERT 的 cue_agent 行 id；也只按它删，不按 {@code user_id} 整段删（这个号段别人也在种行）。 */
+    private final List<Long> seededAgentIds = new ArrayList<>();
+
     @AfterEach
-    void cleanUp() throws Exception {
-        try (Connection conn = dataSource.getConnection()) {
-            for (Long id : insertedIds) {
-                try (var ps = conn.prepareStatement("DELETE FROM cue_pending_confirm WHERE id = ?")) {
-                    ps.setLong(1, id);
-                    ps.executeUpdate();
-                }
-            }
+    void cleanUp() throws SQLException {
+        try (Connection connection = dataSource.getConnection()) {
+            deleteByIds(connection, "cue_pending_confirm", insertedIds);
+            deleteByIds(connection, "cue_agent", seededAgentIds);
         }
         insertedIds.clear();
+        seededAgentIds.clear();
     }
 
     @Test
     void cue_agent四列的形状与默认值如设计所述() throws Exception {
         try (Connection conn = dataSource.getConnection();
-             ResultSet rs = conn.getMetaData().getColumns(null, null, "cue_agent", null)) {
+             var rs = conn.createStatement().executeQuery(
+                 "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS"
+                     + " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'cue_agent'")) {
             List<String> columns = new ArrayList<>();
             while (rs.next()) {
-                columns.add(rs.getString("COLUMN_NAME"));
+                columns.add(rs.getString(1));
             }
             assertThat(columns).contains("gender", "age", "persona", "likes");
         }
         // 真实 INSERT 一遍才叫默认值：getColumns 的 IS_AUTOINC/DATA_TYPE 与"不写这四列会落成什么"是两件事
+        long probeId;
         try (Connection conn = dataSource.getConnection();
-             var ps = conn.prepareStatement("INSERT INTO cue_agent (user_id, name, avatar) VALUES (?, ?, '')")) {
+             var ps = conn.prepareStatement("INSERT INTO cue_agent (user_id, name, avatar) VALUES (?, ?, '')",
+                 Statement.RETURN_GENERATED_KEYS)) {
             ps.setLong(1, USER_ID);
             ps.setString(2, "schema-probe");
             ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                assertThat(keys.next()).as("InnoDB 自增 id 要当场记下，cleanUp 只认它").isTrue();
+                probeId = keys.getLong(1);
+            }
         }
+        seededAgentIds.add(probeId);
+        // 按记下的 id 读回：换号段跑、或上一遍留了行，都不会让这条断言读到别人的探针
         try (Connection conn = dataSource.getConnection();
-             var st = conn.createStatement();
-             ResultSet rs = st.executeQuery("SELECT gender, age, likes, ISNULL(persona) FROM cue_agent"
-                 + " WHERE user_id = " + USER_ID + " AND name = 'schema-probe'")) {
-            assertThat(rs.next()).isTrue();
-            assertThat(rs.getString("gender")).isEqualTo("UNKNOWN");
-            assertThat(rs.getObject("age")).isNull();
-            assertThat(rs.getString("likes")).isEmpty();
-            assertThat(rs.getInt(4)).isEqualTo(1);
+             var ps = conn.prepareStatement("SELECT gender, age, likes, ISNULL(persona) FROM cue_agent WHERE id = ?")) {
+            ps.setLong(1, probeId);
+            try (ResultSet rs = ps.executeQuery()) {
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getString("gender")).isEqualTo("UNKNOWN");
+                assertThat(rs.getObject("age")).isNull();
+                assertThat(rs.getString("likes")).isEmpty();
+                assertThat(rs.getInt(4)).isEqualTo(1);
+            }
         }
-        try (Connection conn = dataSource.getConnection(); var st = conn.createStatement()) {
-            st.executeUpdate("DELETE FROM cue_agent WHERE user_id = " + USER_ID);
+    }
+
+    @Test
+    void cue_pending_confirm的三条索引各自覆盖哪些列() throws Exception {
+        // 这张表存在的理由就是这三问都能按索引问；列序不一样第三问就得回表，所以名字与列一起钉
+        try (Connection conn = dataSource.getConnection();
+             var rs = conn.createStatement().executeQuery(
+                 "SELECT INDEX_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS COLUMNS"
+                     + " FROM INFORMATION_SCHEMA.STATISTICS"
+                     + " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'cue_pending_confirm'"
+                     + " GROUP BY INDEX_NAME")) {
+            Map<String, String> columnsByIndex = new HashMap<>();
+            while (rs.next()) {
+                columnsByIndex.put(rs.getString(1), rs.getString(2));
+            }
+            assertThat(columnsByIndex)
+                .as("uk_tool_call 是唯一的那条唯一键（幂等全靠它），另一条唯一约束是主键 id")
+                .containsEntry("uk_tool_call", "tool_call_id")
+                .containsEntry("idx_conversation_status", "conversation_id,status")
+                .containsEntry("idx_status_expires", "status,expires_at");
         }
     }
 
     @Test
     void 同一个tool_call_id插第二条撞唯一键() {
-        PendingConfirm first = row("tc-dup-1");
+        // 号每次跑现取：万一上一遍漏了行，也是第二条撞第一条、id 已经记下、cleanUp 照样删得掉，
+        // 而不是第一条就抛、什么都没记、之后每遍都红在同一个地方
+        String toolCallId = "tc-dup-" + System.nanoTime();
+        PendingConfirm first = row(toolCallId);
         pendingMapper.insert(first);
         insertedIds.add(first.getId());
 
-        assertThatThrownBy(() -> pendingMapper.insert(row("tc-dup-1")))
+        assertThatThrownBy(() -> pendingMapper.insert(row(toolCallId)))
             .isInstanceOf(DuplicateKeyException.class);
     }
 
@@ -118,6 +177,26 @@ class PersonaSchemaConstraintTest {
 
         assertThat(pendingMapper.toTerminal(pending.getId(), "ALLOWED", LocalDateTime.now())).isEqualTo(1);
         // 用户连点两次：第二次一行都改不到，端上就该看到"已处理"而不是再执行一遍
+        assertThat(pendingMapper.toTerminal(pending.getId(), "ALLOWED", LocalDateTime.now())).isZero();
+    }
+
+    /**
+     * {@code deleted = 0} 那半个前置条件：这条 UPDATE 是手写 SQL，MyBatis-Plus 不会替它拼逻辑删除条件，
+     * 少写这一句就能把已逻辑删除的未决行改成终态（卡片再也看不见它，但状态机动了）。
+     * 置 deleted 也走裸 JDBC：走 mapper 的话 MP 自己的逻辑删除过滤会先把这条 UPDATE 挡掉，验不到谓词本身。
+     */
+    @Test
+    void 逻辑删除过的行状态UPDATE一行都改不到() throws SQLException {
+        PendingConfirm pending = row("tc-deleted-" + System.nanoTime());
+        pendingMapper.insert(pending);
+        insertedIds.add(pending.getId());
+
+        try (Connection conn = dataSource.getConnection();
+             var ps = conn.prepareStatement("UPDATE cue_pending_confirm SET deleted = 1 WHERE id = ?")) {
+            ps.setLong(1, pending.getId());
+            assertThat(ps.executeUpdate()).as("种下去的那行确实在").isEqualTo(1);
+        }
+
         assertThat(pendingMapper.toTerminal(pending.getId(), "ALLOWED", LocalDateTime.now())).isZero();
     }
 
@@ -143,6 +222,25 @@ class PersonaSchemaConstraintTest {
                 pk.add(rs.getString(1));
             }
             assertThat(pk).containsExactly("session_id", "state_key", "item_index");
+        }
+    }
+
+    /**
+     * 按 id 精确物理删除（口径照 {@link UsageStatsConstraintTest} 的同名方法）：表名是写在代码里的字面量，
+     * 值全走占位符，两张表都只删本类 INSERT 回填的 id，别人的行一条都碰不到。
+     * 放在 {@code @AfterEach} 而不是测试体里：断言失败也照跑，探针行不会留给下一遍。
+     */
+    private static void deleteByIds(Connection connection, String table, List<Long> ids) throws SQLException {
+        if (ids.isEmpty()) {
+            return;
+        }
+        String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
+        try (PreparedStatement statement =
+                 connection.prepareStatement("DELETE FROM " + table + " WHERE id IN (" + placeholders + ")")) {
+            for (int i = 0; i < ids.size(); i++) {
+                statement.setLong(i + 1, ids.get(i));
+            }
+            statement.executeUpdate();
         }
     }
 

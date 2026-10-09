@@ -7,7 +7,7 @@ ALTER TABLE `cue_agent`
     ADD COLUMN `gender`  VARCHAR(8)          NOT NULL DEFAULT 'UNKNOWN' COMMENT '性别：MALE 男 FEMALE 女 UNKNOWN 未设定；"没填"与"未知"只有这一种写法，不留 NULL' AFTER `system_prompt`,
     ADD COLUMN `age`     SMALLINT UNSIGNED   DEFAULT NULL               COMMENT '年纪（岁）；NULL=未设定。0 是有意义的岁数，不拿它当哨兵' AFTER `gender`,
     ADD COLUMN `persona` TEXT                DEFAULT NULL               COMMENT '人格描述，进系统提示词的那一段（PersonaPrompt）' AFTER `age`,
-    ADD COLUMN `likes`   VARCHAR(255)        NOT NULL DEFAULT ''        COMMENT '喜好，逗号分隔；空串=没有。与 tools_allow 同一个形状' AFTER `persona`;
+    ADD COLUMN `likes`   VARCHAR(255)        NOT NULL DEFAULT ''        COMMENT '喜好，逗号分隔；空串=没有，与 avatar 同；tools_allow 本身可空' AFTER `persona`;
 
 -- 2) 未决授权账本。卡片消息只是它的展示，状态权威在这里：
 --    幂等（uk_tool_call）、"入队前有没有未决"（idx_conversation_status）、过期回收（idx_status_expires）
@@ -34,7 +34,9 @@ CREATE TABLE IF NOT EXISTS `cue_pending_confirm` (
 
 -- 3) AgentScope 的会话状态表。列型与主键照框架自己拼的那条建表语句
 --    （agentscope-2.0.3-sources.jar!/io/agentscope/extensions/mysql/state/MysqlAgentStateStore.java:233-241），
---    两处刻意不同：①不建库（我们指现有 cue 库，构造传 createIfNotExist=false）；
+--    两处刻意不同：①不建库（我们指现有 cue 库：构造必须用四参那一个、把库名显式传成 cue 并配
+--      createIfNotExist=false——verifyDatabaseExists()、ensureVersionColumn()、getFullTableName() 都按这个
+--      库名收口，而它的默认值是 agentscope，只传 createIfNotExist=false 的两参构造仍然找 agentscope）；
 --    ②排序规则跟库走 0900_ai_ci 而不是框架默认的 utf8mb4_unicode_ci——同库里两种规则没必要并存。
 --    version 列必须在这里就有：框架构造时无条件走 ensureVersionColumn()，缺列它就会在启动里 ALTER TABLE。
 CREATE TABLE IF NOT EXISTS `agentscope_sessions` (
