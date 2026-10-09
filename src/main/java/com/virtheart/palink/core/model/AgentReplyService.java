@@ -14,7 +14,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
-import io.agentscope.core.state.InMemoryAgentStateStore;
+import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.tool.Toolkit;
 import lombok.RequiredArgsConstructor;
 import org.bson.Document;
@@ -96,6 +96,9 @@ public class AgentReplyService implements AgentRunner {
 
     private final SandboxLifecycle sandboxLifecycle;
 
+    /** 跨任务复用的会话状态存储：授权挂起态要活到用户点卡片那一刻（Task 3）。 */
+    private final AgentStateStore stateStore;
+
     /**
      * 跑一轮：取历史 → 带着 sandbox_* 工具跑 ReAct → 把正文写回会话 → 任务边界停沙盒。
      *
@@ -144,8 +147,10 @@ public class AgentReplyService implements AgentRunner {
             new CallContext(task.getUserId(), task.getAgentId(), task.getConversationId(), null, "AGENT_RUN"));
         Toolkit toolkit = toolFactory.forTask(agent,
             new SandboxCallContext(task.getAgentId(), task.getUserId(), task.getId(), task.getConversationId()));
-        // 会话消息由 ReActAgent 自己维护（defaultSessionId + stateStore）：每个任务一个内存 store，
-        // 所以这里传进去的 messages 就是全部上下文，不存在"会话里还存着上一次任务的另一份历史"
+        // 会话消息由 ReActAgent 自己维护（defaultSessionId + stateStore）：store 是跨任务复用的单例，
+        // 所以同一 (userId, sessionId) 键上上一次任务存下的上下文会被读回来，而这里传进去的历史是
+        // **追加**在它上面的（ReActAgent.java:1747 -> CallExecution.addToContext，:2257-2260）。
+        // "传进去的就是全部上下文"那句已经不成立：同一段对话在模型眼里会出现两遍。
         try (ReActAgent reactAgent = ReActAgent.builder()
             .name("palink-agent-" + agent.getId())
             // 系统提示词只从 builder 给：再塞一条 MsgRole.SYSTEM 进上下文会出现两份人设。
@@ -155,7 +160,9 @@ public class AgentReplyService implements AgentRunner {
             .toolkit(toolkit)
             .maxIters(MAX_TOOL_ITERS)
             .defaultSessionId(task.getConversationId())
-            .stateStore(new InMemoryAgentStateStore())
+            // 同一个单例：HITL 挂起时框架把 ASKING 态写进这里，几分钟后另一个任务从同一 key 读回
+            // （键是 userId + sessionId，见 defaultSessionId 与 RuntimeContext）。
+            .stateStore(stateStore)
             .build()) {
 
             Msg reply = reactAgent.call(messages, RuntimeContext.builder()

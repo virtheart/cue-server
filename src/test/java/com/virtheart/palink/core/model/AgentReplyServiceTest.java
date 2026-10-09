@@ -25,6 +25,7 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.state.InMemoryAgentStateStore;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.junit.jupiter.api.AfterEach;
@@ -154,8 +155,9 @@ class AgentReplyServiceTest {
     }
 
     private AgentReplyService service() {
+        // stateStore 用内存实现：这几条测的是任务边界的接线，不起 Spring、也不碰真库。
         return new AgentReplyService(messageWriter, agentMapper, catalog, modelFactory, callLogWriter,
-            new SandboxToolFactory(lifecycle), lifecycle);
+            new SandboxToolFactory(lifecycle), lifecycle, new InMemoryAgentStateStore());
     }
 
     private static Agent agent() {
