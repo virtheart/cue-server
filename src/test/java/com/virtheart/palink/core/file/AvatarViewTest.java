@@ -120,7 +120,26 @@ class AvatarViewTest {
             "persona", "likes", "toolsAllow", "toolsDeny", "status", "createTime", "updateTime");
         assertThat(json).containsEntry("avatar", "https://oss.example.com/cue/users/19/agent.png?imageView2/2/w/216/format/webp&e=604800");
         assertThat(json).containsEntry("avatarKey", "users/19/agent.png");
-        // 自我设定四字段是 of() 里那四行拷进去的：漏一行端上读到的就是 undefined，而键仍在、看不出问题
+    }
+
+    /**
+     * 自我设定四字段是 {@code AgentVO.of} 里那四行拷进去的，独立成一条用例：
+     *
+     * <p>为什么不跟着上面那条"键里没有 userId"——键集断言只看键在不在，少拷一行时键照旧在、值是 null，
+     * 端上读到 undefined 而测试全绿；真要删掉 userId 那条的人，顺手就会把这几行唯一的证明一起删了。
+     * 四个值也在这条里自己种：共享 fixture 被谁裁剪时，这条证明不该跟着没。
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void 自我设定四字段由of方法带进响应() {
+        Agent agent = guide();
+        agent.setGender("FEMALE");
+        agent.setAge(28);
+        agent.setPersona("话少，但交代的事会做完");
+        agent.setLikes("手冲咖啡,深夜写代码");
+
+        Map<String, Object> json = mapper.readValue(mapper.writeValueAsString(AgentVO.of(agent, view)), Map.class);
+
         assertThat(json).containsEntry("gender", "FEMALE").containsEntry("age", 28)
             .containsEntry("likes", "手冲咖啡,深夜写代码")
             .containsEntry("persona", "话少，但交代的事会做完");
@@ -155,10 +174,6 @@ class AvatarViewTest {
         agent.setName("导航助手");
         agent.setAvatar("users/19/agent.png");
         agent.setSystemPrompt("带路");
-        agent.setGender("FEMALE");
-        agent.setAge(28);
-        agent.setPersona("话少，但交代的事会做完");
-        agent.setLikes("手冲咖啡,深夜写代码");
         agent.setToolsAllow("maps");
         agent.setToolsDeny("shell");
         agent.setStatus("CREATED");

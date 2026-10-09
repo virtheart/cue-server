@@ -163,6 +163,9 @@ class AgentReplyServiceTest {
         agent.setId(3L);
         agent.setUserId(1L);
         agent.setSystemPrompt("你是个爱动手的智能体。");
+        // 种一个自我设定字段：下面那条 SYSTEM 断言靠它证明组装点真的走 PersonaPrompt，
+        // 而不是自己拿 blankToDefault 凑一句人设——不种字段的话两种写法产出同一串，测试分不出来。
+        agent.setGender("FEMALE");
         return agent;
     }
 
@@ -297,8 +300,13 @@ class AgentReplyServiceTest {
         // 历史那条 USER 也在（历史拼装没丢），工具结果让第二轮上下文变长
         List<Msg> firstRound = model.rounds.get(0);
         List<Msg> system = firstRound.stream().filter(m -> m.getRole() == MsgRole.SYSTEM).toList();
-        assertThat(system).singleElement().satisfies(m ->
-            assertThat(m.getTextContent()).isEqualTo("你是个爱动手的智能体。"));
+        // singleElement 钉"上下文里只有一份人设"；后面四条钉"这一份是 PersonaPrompt 拼出来的"：
+        // 组装点若退回裸 blankToDefault，首句一模一样，只有外壳/性别行/契约那句能区分出来。
+        assertThat(system).singleElement().satisfies(m -> assertThat(m.getTextContent())
+            .startsWith("你是个爱动手的智能体。")
+            .contains("<自我设定>")
+            .contains("性别：女")
+            .contains("agent_update_persona"));
         assertThat(firstRound.stream().map(Msg::getTextContent)).contains("帮我算 6*7");
         assertThat(model.rounds.get(1)).hasSizeGreaterThan(firstRound.size());
         assertThat(model.calls.get()).isEqualTo(2);

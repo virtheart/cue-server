@@ -90,6 +90,9 @@ public final class PersonaPrompt {
 
     /**
      * 逗号分隔 → 逐项 trim、丢空。人手写进库的东西两侧总有空格（同 {@code AgentToolPolicy} 的口径）。
+     *
+     * @param likes 列值，可为 null；全是空白也算"没有"
+     * @return 切好的条目，保持列里的顺序；一项都没有时是空列表，不是 null
      */
     private static List<String> likesOf(String likes) {
         List<String> items = new ArrayList<>();

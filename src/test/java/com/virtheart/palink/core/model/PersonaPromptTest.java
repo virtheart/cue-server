@@ -47,6 +47,24 @@ class PersonaPromptTest {
         assertThat(text).doesNotContain("- \n").doesNotContain("- $");
     }
 
+    /**
+     * 三条"改坏了也照样绿"的口径，全都长在人手写进库的那种行上，所以各钉一条断言：
+     *
+     * <p>① 0 是真岁数（{@code Agent#getAge} 的注释与 V3 的列注释都写明"NULL=未设定，0 有意义"），
+     * 把它跟 null 混为一谈就少给模型一行——而 {@code getAge() != null && getAge() > 0} 那种写法
+     * 恰好会静默吃掉 0 岁。
+     * ② 列是 VARCHAR 不是枚举，DBA 手改出来的行不保证大小写；只认大写就等于这条设定整体丢失。
+     * ③ {@code persona} 只剩空白、{@code likes} 只有逗号时空白时等于没设定：出「人格：」这种
+     * 值为空的行，就是递给模型一个"你得凭空回答"的字段——spec §2 明确不许。
+     */
+    @Test
+    void 人手写进库的行_0岁要出现_小写枚举要认_纯空白不出现() {
+        assertThat(PersonaPrompt.compose(agent("UNKNOWN", 0, " , ", null)))
+            .contains("年纪：0").doesNotContain("喜好").doesNotContain("人格");
+        assertThat(PersonaPrompt.compose(agent("female", null, null, null))).contains("性别：女");
+        assertThat(PersonaPrompt.compose(agent("UNKNOWN", null, " , ", "   \n "))).isEmpty();
+    }
+
     @Test
     void 契约那句带着工具名一起进提示词() {
         String text = PersonaPrompt.compose(agent("FEMALE", null, null, null));
