@@ -55,6 +55,14 @@ public class SandboxToolFactory {
         // 它不进 TOOL_NAMES——那四个是"沙盒能力"的白名单口径，而改自己设定是 Agent 的自带能力，
         // 不该被 tools_allow 支配（spec §0 决定 5）。
         toolkit.registerTool(new PersonaTools(agentMapper, agent, context));
+        // 但"黑名单永远压过白名单"这条对它照样成立（AgentToolPolicy 的既有口径）：管理员往 tools_deny
+        // 写 agent_update_persona 就必须真的没有这个工具，所以只过 deny 那半个判断来摘。
+        // 摘掉之后 AgentPermissions.forTask() 里那条 ASK 规则就指向一个不存在的工具，这没有副作用：
+        // Task 3 之后普通回合每轮先清会话状态键、每轮的 permissionContext 都是 builder 现给的那份权威，
+        // 这张表不是跨轮的状态，要关一个工具只摘 Toolkit 里的这一个就够。
+        if (AgentToolPolicy.denied(agent, AgentPermissions.PERSONA_TOOL)) {
+            toolkit.removeTool(AgentPermissions.PERSONA_TOOL);
+        }
         // registerTool 会把对象上所有 @Tool 方法都登记，白名单只能登记完再摘：
         // 挡不住 schema 的"过滤"等于没过滤——模型会去调一个本不该有的工具，然后拿到 TOOL_NOT_REGISTERED
         for (String name : TOOL_NAMES) {

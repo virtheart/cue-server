@@ -268,7 +268,7 @@ class SandboxToolLoopTest {
     }
 
     @Test
-    void 工具不可见时模型拿不到sandbox_exec这个schema() {
+    void 沙盒那四个被tools_deny全摘后只剩自我设定工具() {
         SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
         Agent denied = agent();
         denied.setToolsDeny("sandbox_exec,sandbox_write_file,sandbox_read_file,sandbox_list_files");
@@ -276,10 +276,25 @@ class SandboxToolLoopTest {
         Toolkit toolkit = new SandboxToolFactory(lifecycle, mock(AgentMapper.class))
             .forTask(denied, new SandboxCallContext(3L, 1L, 7L, "665f0c"));
 
-        // 名单从"空"变成"只剩自我设定那一条"：四个 sandbox_* 都能被 tools_deny 摘掉，
-        // 而 agent_update_persona 不吃白名单（spec §0 决定 5，它是 Agent 的自带能力）。
+        // 名单从"四个沙盒 + 自我设定"缩到"只剩自我设定那一条"：四个 sandbox_* 都能被 tools_deny 摘掉。
         // 这里仍是整集合断言——多注册或漏注册任何一条都红。
         assertThat(toolkit.getToolNames()).containsExactlyInAnyOrder(AgentPermissions.PERSONA_TOOL);
+    }
+
+    @Test
+    void 自我设定工具被tools_deny摘掉时四个沙盒工具照常在场() {
+        SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
+        Agent denied = agent();
+        denied.setToolsDeny(AgentPermissions.PERSONA_TOOL);
+
+        Toolkit toolkit = new SandboxToolFactory(lifecycle, mock(AgentMapper.class))
+            .forTask(denied, new SandboxCallContext(3L, 1L, 7L, "665f0c"));
+
+        // 与上面那条是一对反例：那条沙盒全被摘、剩自我设定；这条自我设定被摘、沙盒四个一个不少。
+        // "改自己设定是自带能力、不吃 tools_allow"（spec §0 决定 5）不等于"黑名单也管不了它"——
+        // 黑名单永远压过白名单是 AgentToolPolicy 的既有口径，管理员写了 agent_update_persona 就必须生效。
+        // 整集合断言：摘的只有那一条，多摘少摘都红。
+        assertThat(toolkit.getToolNames()).containsExactlyInAnyOrderElementsOf(SandboxToolFactory.TOOL_NAMES);
     }
 
     @Test

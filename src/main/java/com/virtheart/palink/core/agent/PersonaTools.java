@@ -39,14 +39,23 @@ public class PersonaTools {
 
     private final AgentMapper agentMapper;
 
-    /** 本轮读到的那行：比对与卡片旧值都取自它，不再二次查询。 */
-    private final Agent snapshot;
+    /**
+     * 工具此刻看到的这四个值。
+     *
+     * <p>构造时是本轮读到的那一行（{@code forTask} 传进来的 snapshot），此后<b>写成功就换一份新的</b>：
+     * 一次任务里连着提两次是常态，第二次提议的比对基线必须是第一次写进去之后的值，
+     * 否则模型照着回包填 {@code expect_*} 反而永远对不上（回错值比回旧值更糟，它会把下一次复核带偏）。
+     *
+     * <p>不换对象而是原地改传进来的那一份不行：它是 {@code SandboxToolFactory.forTask} 手里同一行，
+     * 沙盒工具用的就是它，改一个工具的内部状态会外溢到另一个工具。
+     */
+    private Agent view;
 
     private final SandboxCallContext context;
 
     public PersonaTools(AgentMapper agentMapper, Agent snapshot, SandboxCallContext context) {
         this.agentMapper = agentMapper;
-        this.snapshot = snapshot;
+        this.view = snapshot;
         this.context = context;
     }
 
@@ -55,11 +64,13 @@ public class PersonaTools {
      * @param age           要改成的年纪，null=不改
      * @param likes         要改成的喜好（逗号分隔），null=不改
      * @param persona       要改成的人格描述，null=不改
-     * @param expectGender  模型看到的当前性别
-     * @param expectAge     模型看到的当前年纪
-     * @param expectLikes   模型看到的当前喜好
-     * @param expectPersona 模型看到的当前人格描述
-     * @return JSON：{@code {ok:true,changed:{...}}} 或 {@code {ok:false,reason,current:{...}}}
+     * @param expectGender  改 gender 时必填：填系统提示词里"性别"那行括号里的原值，不改该项时可省
+     * @param expectAge     改 age 时必填：填提示词里"年纪"那行的数字，不改该项时可省
+     * @param expectLikes   改 likes 时必填：填"喜好（原值：…）"那行括号里的**整串**（不是切好的某一条），
+     *                      不改该项时可省
+     * @param expectPersona 改 persona 时必填：填提示词里"人格"那行后面的那段话，不改该项时可省
+     * @return JSON：{@code {ok:true,changed:{...}}}（changed 是这次写进去之后的值）
+     *         或 {@code {ok:false,reason,current:{...}}}（current 是此刻的真值）
      */
     @Tool(name = AgentPermissions.PERSONA_TOOL, readOnly = false, concurrencySafe = false,
         description = "提议修改你自己的性别、年纪、喜好、人格描述。这四个值存在你的档案里，不在你的记忆里；"
@@ -91,10 +102,10 @@ public class PersonaTools {
         }
         // 比对一律按"trim 后相等"，空串与 null 视为同一种"没值"：库里 likes 是空串而模型省略了
         // expect_likes，不该被判成对不上。每一项都只在"这次要改它"时才要求对应的 expect_*。
-        if ((gender != null && !same(expectGender, snapshot.getGender()))
-            || (age != null && !Objects.equals(expectAge, snapshot.getAge()))
-            || (likes != null && !same(expectLikes, snapshot.getLikes()))
-            || (persona != null && !same(expectPersona, snapshot.getPersona()))) {
+        if ((gender != null && !same(expectGender, view.getGender()))
+            || (age != null && !Objects.equals(expectAge, view.getAge()))
+            || (likes != null && !same(expectLikes, view.getLikes()))
+            || (persona != null && !same(expectPersona, view.getPersona()))) {
             // current 必须回：模型拿到真值才知道是该重读再提一次，还是承认自己看错了
             return new JSONObject().set("ok", false).set("reason", "expect_mismatch")
                 .set("current", currentJson()).toString();
@@ -122,6 +133,17 @@ public class PersonaTools {
         if (rows == 0) {
             return new JSONObject().set("ok", false).set("reason", "agent_gone").toString();
         }
+        // 视图换到写后的值：成功与拒绝两条路径回的都是"此刻真实值"
+        Agent next = new Agent();
+        // id 与 user_id 一起带上，视图保持"一行档案"的形状；patch 里非 null 的才是这次真落库的那几项
+        // （写入侧已经 trim/大写归一），其余沿用现值
+        next.setId(view.getId());
+        next.setUserId(view.getUserId());
+        next.setGender(patch.getGender() != null ? patch.getGender() : view.getGender());
+        next.setAge(patch.getAge() != null ? patch.getAge() : view.getAge());
+        next.setLikes(patch.getLikes() != null ? patch.getLikes() : view.getLikes());
+        next.setPersona(patch.getPersona() != null ? patch.getPersona() : view.getPersona());
+        view = next;
         return new JSONObject().set("ok", true).set("changed", currentJson()).toString();
     }
 
@@ -135,10 +157,12 @@ public class PersonaTools {
         if (age != null && (age < 0 || age > AGE_MAX)) {
             return "bad_age";
         }
-        if (persona != null && persona.length() > PERSONA_MAX) {
+        // 长度按 trim 后量：落库的本来就是 trim 值（见 updatePersona 里那四处 set），
+        // 按 trim 前量会把"正好写满"的合法提议判成超长，而模型收到的理由是它删不掉的那个。
+        if (persona != null && persona.trim().length() > PERSONA_MAX) {
             return "bad_persona";
         }
-        if (likes != null && likes.length() > LIKES_MAX) {
+        if (likes != null && likes.trim().length() > LIKES_MAX) {
             return "bad_likes";
         }
         return null;
@@ -150,9 +174,9 @@ public class PersonaTools {
 
     private JSONObject currentJson() {
         return new JSONObject()
-            .set("gender", snapshot.getGender())
-            .set("age", snapshot.getAge())
-            .set("likes", snapshot.getLikes())
-            .set("persona", snapshot.getPersona());
+            .set("gender", view.getGender())
+            .set("age", view.getAge())
+            .set("likes", view.getLikes())
+            .set("persona", view.getPersona());
     }
 }

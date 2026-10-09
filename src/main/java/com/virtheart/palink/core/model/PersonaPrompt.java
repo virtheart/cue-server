@@ -9,9 +9,13 @@ import java.util.List;
 /**
  * 自我设定 → 系统提示词那一段（spec §2）。
  *
- * <p>三条口径，一条一个测试钉着：①只带非空字段，"年纪：未知"那种行是给模型添乱；
+ * <p>四条口径，一条一个测试钉着：①只带非空字段，"年纪：未知"那种行是给模型添乱；
  * ②四个都空就返回空串、整段不出现，外壳也不出现；③段尾固定一句契约说明，把"这些值在档案里、
- * 不在记忆里"和"要改只能调 {@code agent_update_persona}"钉在离字段最近的地方。
+ * 不在记忆里"和"要改只能调 {@code agent_update_persona}"钉在离字段最近的地方；
+ * ④{@code agent_update_persona} 的 {@code expect_*} 比哪一份，这一段就得把那一份原样摆出来——
+ * 所以性别行在译名之外带"（原值 FEMALE）"，喜好表头在 bullet 之外带拆行之前的整串。
+ * 少了第四条，模型照提示词抄 {@code expect_*} 会必然对不上（译名与拆行都是这里加工出来的，
+ * 加工过的值抄不出原始值）。
  *
  * <p>为什么单独一个类而不是塞进 {@code AgentReplyService}：这段文本是**契约**（模型会照着它决定
  * 怎么改自己），而组装点每轮都要过它；放在 runner 里就只能靠起 Spring 才能验，而它不需要任何东西。
@@ -28,7 +32,8 @@ public final class PersonaPrompt {
      * 为了别的包读常量而放开可见性，等于让一个生产代码的形态由测试的位置决定。
      */
     static final String CONTRACT = "以上字段存在你的档案里，不在你的记忆里；要改它们只能调用 "
-        + "agent_update_persona 提议、由用户确认。不要凭印象回答这几项，也不要说“我记住了”。";
+        + "agent_update_persona 提议、由用户确认。改哪一项，就把那一行显示的原值一字不改填进它对应的 "
+        + "expect_*，对不上这次提议会被拒。不要凭印象回答这几项，也不要说“我记住了”。";
 
     private PersonaPrompt() {
     }
@@ -58,14 +63,17 @@ public final class PersonaPrompt {
         List<String> lines = new ArrayList<>();
         String gender = genderOf(agent.getGender());
         if (gender != null) {
-            lines.add("性别：" + gender);
+            // 括号里带的是列里那一串：agent_update_persona 的 expect_gender 比的就是它，
+            // 只给译名就等于要一个模型抄不到的值（译名是这里现加工的）。
+            lines.add("性别：" + gender + "（原值 " + agent.getGender().trim() + "）");
         }
         if (agent.getAge() != null) {
             lines.add("年纪：" + agent.getAge());
         }
         List<String> likes = likesOf(agent.getLikes());
         if (!likes.isEmpty()) {
-            lines.add("喜好：");
+            // 表头带拆行之前的整串：expect_likes 要的是这一份，bullet 是加工过的、拆完就不复原了
+            lines.add("喜好（原值：" + agent.getLikes().trim() + "）：");
             for (String item : likes) {
                 lines.add("- " + item);
             }
