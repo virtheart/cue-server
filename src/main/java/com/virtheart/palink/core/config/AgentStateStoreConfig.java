@@ -4,6 +4,7 @@ import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.extensions.mysql.state.MysqlAgentStateStore;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -12,10 +13,11 @@ import javax.sql.DataSource;
 /**
  * AgentScope 的会话状态存储：HITL 的挂起态活在这里，所以它必须是跨任务复用的单例。
  *
- * <p>为什么不能像之前那样每轮 new 一个内存实现：授权门挂起时框架把
- * {@code ToolUseBlock.state=ASKING} 连同整段上下文写进 {@code AgentState.context}
- * （{@code ReActAgent.java:475-497,544}），本次 {@code call()} 就结束了——用户几分钟后点"同意"，
- * 恢复的是**另一个任务、另一个 Agent 实例**。内存实现活不到那时候。
+ * <p>为什么不能像之前那样每轮 new 一个内存实现：授权门挂起时框架把 {@code ToolUseBlock.state=ASKING}
+ * （设在 {@code ReActAgent.java:2856}）连同整段上下文经 {@code saveStateToSession}（{@code :475-497}）
+ * 写进 store 的 {@code agent_state} 键（{@code :544}），本次 {@code call()} 就结束了——用户几分钟后点"同意"，
+ * 恢复的是**另一个任务、另一个 Agent 实例**，它读回这段上下文才走得了 {@code :1753-1757} 那条恢复分支。
+ * 内存实现活不到那时候。
  *
  * <p>{@code createIfNotExist} 传 false：表由 {@code V3__agent_persona.sql} 建。传 true 的话框架会
  * 顺手 {@code CREATE DATABASE IF NOT EXISTS} 并用 {@code utf8mb4_unicode_ci}
@@ -31,7 +33,27 @@ public class AgentStateStoreConfig {
     /** 框架内部的表名常量，与 V3 建的那张表同名。 */
     private static final String TABLE = "agentscope_sessions";
 
+    /**
+     * 建那个跨任务复用的状态存储。
+     *
+     * <p>{@link DependsOnDatabaseInitialization} 把"必须等 Flyway 建完表"写成显式约束：本 bean 是
+     * 饿汉 {@code @Bean}，构造期就读 {@code INFORMATION_SCHEMA} 并在表不存在时直接抛
+     * （{@code MysqlAgentStateStore.java:282-305}），空库上第一次启动就是先有表还是先有 bean 的死结。
+     * 现在能起来靠的是 bean 定义的注册顺序恰好把 {@code flywayInitializer} 排在前面——那是巧合不是约束；
+     * 加上注解后 Spring 显式让本 bean 依赖被检测到的数据库初始化器。Flyway 关掉时检测不到初始化器，
+     * 注解就是惰性的（不会指向一个不存在的 bean）。
+     *
+     * @param dataSource 业务库数据源，状态表与业务表同库
+     * @param jdbcUrl {@code spring.datasource.url} 原值，库名由它推（见类注释）
+     * @return 指向 {@code <database>.agentscope_sessions}、{@code createIfNotExist=false} 的 MySQL 实现
+     * @throws IllegalStateException 库名推不出来（{@link #databaseFrom}），或 {@code spring.datasource.url}
+     *                               指向的库/状态表还不存在（{@code verifyDatabaseExists}/
+     *                               {@code verifyTableExists}）——迁移没跑就启动
+     * @throws RuntimeException 构造期连不上库——{@code MysqlAgentStateStore} 把 {@code SQLException}
+     *                         包成 RuntimeException 抛出
+     */
     @Bean
+    @DependsOnDatabaseInitialization
     public AgentStateStore agentStateStore(DataSource dataSource,
                                            @Value("${spring.datasource.url}") String jdbcUrl) {
         String database = databaseFrom(jdbcUrl);
@@ -44,7 +66,8 @@ public class AgentStateStoreConfig {
      *
      * @param jdbcUrl {@code spring.datasource.url} 原值
      * @return 路径段上的库名
-     * @throws IllegalStateException URL 为空、没有路径段、或段是 "/"——那意味着状态要写进一个说不清的库
+     * @throws IllegalStateException URL 为 null、形状里没有 {@code //}（认不出来）、之后没有路径段、
+     *                               或抠出来的库名是空串——那意味着状态要写进一个说不清的库
      */
     static String databaseFrom(String jdbcUrl) {
         if (jdbcUrl == null) {

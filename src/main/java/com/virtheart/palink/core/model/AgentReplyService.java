@@ -119,6 +119,10 @@ public class AgentReplyService implements AgentRunner {
      * 另外 maxIters 到顶时框架会再追加一次"总结"模型调用。真出现常常顶到 120 秒的回答，
      * 调的是这里与沙盒超时两项，不是某一次模型调用；预算<b>不</b>按工具往返的上界重算（类注释）。
      *
+     * <p>上下文只有一份：普通回合进 {@code ReActAgent} 之前先清该 (userId, sessionId) 键在 store 里
+     * 的状态，模型看到的就是 {@code HISTORY_LIMIT} 条 Mongo 历史——恢复回合（Task 9）不能清，理由写在
+     * 那一行上面。
+     *
      * @param task 已置 RUNNING 的任务行
      * @throws IllegalStateException 智能体不存在，或模型没有产出正文
      */
@@ -147,10 +151,17 @@ public class AgentReplyService implements AgentRunner {
             new CallContext(task.getUserId(), task.getAgentId(), task.getConversationId(), null, "AGENT_RUN"));
         Toolkit toolkit = toolFactory.forTask(agent,
             new SandboxCallContext(task.getAgentId(), task.getUserId(), task.getId(), task.getConversationId()));
-        // 会话消息由 ReActAgent 自己维护（defaultSessionId + stateStore）：store 是跨任务复用的单例，
-        // 所以同一 (userId, sessionId) 键上上一次任务存下的上下文会被读回来，而这里传进去的历史是
-        // **追加**在它上面的（ReActAgent.java:1747 -> CallExecution.addToContext，:2257-2260）。
-        // "传进去的就是全部上下文"那句已经不成立：同一段对话在模型眼里会出现两遍。
+        // 记忆的唯一权威是 Mongo 那 20 条，不是 store：store 是跨任务复用的单例，activateSlotForContext
+        // 每次 call 都按 (userId, sessionId) 把上一回合存下的整段上下文读回来（ReActAgent.java:658-670），
+        // 而下面传进去的历史是**追加**在它上面的（:1747 addToContext -> :2257-2261 contextMutable().addAll），
+        // reasoning 再把整段上下文原样发给模型、不裁不封顶（:2305）——不清就是同一段对话每回合重喂一遍，
+        // 条数随任务数单调增长。所以普通回合先清该键的状态：读回来是空的，Mongo 历史就是全部上下文，
+        // 与换 store 之前"模型只看见最近 20 条"的口径一致。
+        // Task 9 的恢复回合**必须在这条路上分叉、且不许清**：ToolUseBlock.state=ASKING 就活在这段
+        // context 里（状态设在 :2856，恢复分支靠它 :1753-1757），清了授权卡片就再也无法送达。
+        // 两者不会撞车：uk_agent_running 保证同一 Agent 同时只有一个 RUNNING 任务，
+        // 普通回合与恢复回合不可能在同一会话上重叠。
+        stateStore.delete(String.valueOf(task.getUserId()), task.getConversationId());
         try (ReActAgent reactAgent = ReActAgent.builder()
             .name("palink-agent-" + agent.getId())
             // 系统提示词只从 builder 给：再塞一条 MsgRole.SYSTEM 进上下文会出现两份人设。

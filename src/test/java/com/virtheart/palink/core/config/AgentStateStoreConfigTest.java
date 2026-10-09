@@ -32,6 +32,11 @@ class AgentStateStoreConfigTest {
             .hasMessageContaining("库名");
         assertThatThrownBy(() -> AgentStateStoreConfig.databaseFrom("jdbc:mysql://h:3306/?useSSL=false"))
             .isInstanceOf(IllegalStateException.class);
+        // 空串走的是另一条分支：连 // 都没有，报的是"形状不认识"而不是"没有库名"——
+        // 不钉这一条，把 scheme 判断改坏就没人拦（null 那条消息又不一样）。
+        assertThatThrownBy(() -> AgentStateStoreConfig.databaseFrom(""))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("形状不认识");
         assertThatThrownBy(() -> AgentStateStoreConfig.databaseFrom(null))
             .isInstanceOf(IllegalStateException.class);
     }

@@ -25,7 +25,10 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.InMemoryAgentStateStore;
+import io.agentscope.core.state.State;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.junit.jupiter.api.AfterEach;
@@ -55,7 +58,9 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -154,10 +159,18 @@ class AgentReplyServiceTest {
         logs.stop();
     }
 
+    /** 不关心状态存储的用口：每轮一个独立的内存 store（真正的复用由下面那条两回合的用例钉）。 */
     private AgentReplyService service() {
-        // stateStore 用内存实现：这几条测的是任务边界的接线，不起 Spring、也不碰真库。
+        return service(new InMemoryAgentStateStore());
+    }
+
+    /**
+     * @param stateStore 注给 runner 的会话状态存储——生产里是 {@code AgentStateStoreConfig} 那个单例，
+     *                   单测用内存实现（不起 Spring、不碰真库）
+     */
+    private AgentReplyService service(AgentStateStore stateStore) {
         return new AgentReplyService(messageWriter, agentMapper, catalog, modelFactory, callLogWriter,
-            new SandboxToolFactory(lifecycle), lifecycle, new InMemoryAgentStateStore());
+            new SandboxToolFactory(lifecycle), lifecycle, stateStore);
     }
 
     private static Agent agent() {
@@ -316,6 +329,62 @@ class AgentReplyServiceTest {
         // 任务边界停沙盒：finally 一定跑到，reason 是空串（M10，"空串=正常停止"）
         verify(lifecycle).currentFor(3L);
         verify(lifecycle).release(sandbox, "");
+    }
+
+    /**
+     * Task 3 换单例的两条契约（复核 Finding 3，同时也是 Finding 1 的回归测试）：
+     * <ol>
+     *   <li>状态确实写在<b>注入的那一个</b> store 上，键是 (userId, conversationId)。之前 {@code service()}
+     *       每轮发一个独立的内存实现，把 {@code .stateStore(stateStore)} 换回 {@code new
+     *       InMemoryAgentStateStore()} 整套件都是绿的——"跨任务复用"这件事没有任何东西钉着，
+     *       而它要等 Task 11 才第一次可观测，太晚了。</li>
+     *   <li>普通回合先清该键的状态，所以第二回合模型看到的还是"Mongo 那一份历史"：
+     *       同一对 USER/ASSISTANT 不出现两遍。没清就是 Finding 1 的回归——上一轮的上下文被读回来
+     *       再叠上传进来的历史，条数随任务数单调增长。</li>
+     * </ol>
+     */
+    @Test
+    void 同一会话的第二个回合复用注入的store且不重复喂历史() {
+        stubHistory();
+        Sandbox sandbox = running();
+        when(lifecycle.acquire(3L, 1L, 7L)).thenReturn(sandbox);
+        when(lifecycle.exec(any(Sandbox.class), any(), any())).thenReturn(new ExecResult(0, "42", "", false));
+        when(lifecycle.currentFor(3L)).thenReturn(sandbox);
+
+        // 一个 store 喂给两个先后任务——和生产里"一个 Spring 单例 bean"同形
+        AgentStateStore store = spy(new InMemoryAgentStateStore());
+
+        ScriptedModel firstTurn = new ScriptedModel();
+        when(modelFactory.create(any())).thenReturn(firstTurn);
+        service(store).run(task());
+
+        ScriptedModel secondTurn = new ScriptedModel();
+        when(modelFactory.create(any())).thenReturn(secondTurn);
+        service(store).run(task());
+
+        // (a) 每回合一次状态写、一次状态读，都落在注入的那个对象上：userId 是字符串 "1"，
+        // sessionId 就是会话 id。写走的是 CAS 那一支（ReActAgent.java:557 saveIfVersion）而不是
+        // :544 的裸 save——内存与 MySQL 两个实现的 supportsVersioning() 都是 true（:352），
+        // 生产真跑的就是这条路；读是 activateSlotForContext 每次 call 都回读那一份（:433）。
+        verify(store, times(2)).saveIfVersion(eq("1"), eq(CONVERSATION), eq("agent_state"),
+            any(State.class), anyLong());
+        verify(store, times(2)).getVersioned(eq("1"), eq(CONVERSATION), eq("agent_state"),
+            eq(AgentState.class));
+        // 普通回合清的就是这一个键——清错键等于什么都没清
+        verify(store, times(2)).delete("1", CONVERSATION);
+        verify(messageWriter, times(2)).append(CONVERSATION, "AGENT", 3L, "TEXT", "算出来了：42", "FINAL");
+
+        // (b) 第二回合的输入里没有重复的 USER/ASSISTANT 对：历史只有一份，就是传进来的那 20 条
+        List<Msg> turnTwo = secondTurn.rounds.get(0);
+        assertThat(turnTwo.stream().map(Msg::getTextContent).filter("帮我算 6*7"::equals).count())
+            .as("同一句用户消息在第二回合的输入里出现了几遍").isEqualTo(1);
+        assertThat(turnTwo.stream()
+            .filter(m -> m.getRole() == MsgRole.USER || m.getRole() == MsgRole.ASSISTANT)
+            .filter(m -> m.getTextContent() != null && !m.getTextContent().isBlank())
+            .map(m -> m.getRole() + "=" + m.getTextContent())
+            .toList()).doesNotHaveDuplicates();
+        // 清过状态之后第二回合不比第一回合长；不清就是每回合一叠，条数随任务数单调涨
+        assertThat(turnTwo).hasSameSizeAs(firstTurn.rounds.get(0));
     }
 
     @Test
