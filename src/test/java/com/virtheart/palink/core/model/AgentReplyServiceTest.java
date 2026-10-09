@@ -6,6 +6,7 @@ import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoCollection;
 import com.virtheart.palink.core.agent.AgentPermissions;
+import com.virtheart.palink.core.agent.ConfirmService;
 import com.virtheart.palink.core.agent.SandboxToolFactory;
 import com.virtheart.palink.core.agent.TaskPoller;
 import com.virtheart.palink.core.agent.TaskQueue;
@@ -21,6 +22,7 @@ import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolCallState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
@@ -57,6 +59,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -81,6 +84,9 @@ import static org.mockito.Mockito.when;
  *   <li>整轮超时（{@code .block(replyTimeoutSeconds)} 到点）之后同样是"finally 空串停 + 任务落 FAILED"
  *       （Ruling 62 的回归：故意很慢的桩模型真把截止时间耗掉，不是模拟一个超时异常；
  *       Ruling 65 之后截止时间可注入，这条用约 1 秒的预算跑同一组断言）。</li>
+ *   <li>模型提议改自己的设定时被权限表 park 住：runner 认出 {@code PERMISSION_ASKING}，把那份挂起的
+ *       调用交给 {@code ConfirmService}，且不写正文、不让工具执行。这条还替 Task 4 记的那笔账收尾
+ *       （M4：builder 上 {@code .permissionContext(..)} 那一行被删掉时，之前没有任何用例看得见）。</li>
  * </ol>
  *
  * <p>模型全部是脚本化的假实现（经 Mockito 的 ModelCatalog/ModelFactory 组装进 ModelRouter），
@@ -116,8 +122,14 @@ class AgentReplyServiceTest {
     private SandboxLifecycle lifecycle;
 
     /**
-     * 框架注册工具时打 INFO、"没有正文"的每一轮 ReAct 还打 WARN：收进内存，裸跑输出保持干净
-     * （与 SandboxToolsTest/SandboxToolLoopTest 同一个做法）。
+     * 挂起的去向。用替身而不是真 {@code ConfirmService}：这一条要钉的是"runner 认出 ASKING 之后
+     * 把哪个调用交给了谁"，落库那半由 {@code ConfirmCardTest} 自己钉。
+     */
+    private ConfirmService confirmService;
+
+    /**
+     * 框架注册工具时打 INFO、"没有正文"的每一轮 ReAct 还打 WARN，挂起那一轮也打 INFO：
+     * 收进内存，裸跑输出保持干净（与 SandboxToolsTest/SandboxToolLoopTest 同一个做法）。
      */
     private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
 
@@ -125,6 +137,9 @@ class AgentReplyServiceTest {
 
     /** TaskPoller 失败路径必打一条 warn（带栈）：超时回归测试会真的经过它，同样收进内存。 */
     private Logger pollerLogger;
+
+    /** runner 自己那条 INFO（"本轮挂起等确认"）也在被测路径上：同样收走，别刷裸跑输出。 */
+    private Logger runnerLogger;
 
     @BeforeEach
     void setUp() {
@@ -135,6 +150,9 @@ class AgentReplyServiceTest {
         pollerLogger = (Logger) LoggerFactory.getLogger(TaskPoller.class);
         pollerLogger.addAppender(logs);
         pollerLogger.setAdditive(false);
+        runnerLogger = (Logger) LoggerFactory.getLogger(AgentReplyService.class);
+        runnerLogger.addAppender(logs);
+        runnerLogger.setAdditive(false);
 
         messageWriter = mock(MessageWriter.class);
         agentMapper = mock(AgentMapper.class);
@@ -142,6 +160,7 @@ class AgentReplyServiceTest {
         modelFactory = mock(ModelFactory.class);
         callLogWriter = mock(CallLogWriter.class);
         lifecycle = mock(SandboxLifecycle.class);
+        confirmService = mock(ConfirmService.class);
 
         when(agentMapper.selectOne(any())).thenReturn(agent());
         ModelConfig row = new ModelConfig();
@@ -158,6 +177,8 @@ class AgentReplyServiceTest {
         coreLogger.setAdditive(true);
         pollerLogger.detachAppender(logs);
         pollerLogger.setAdditive(true);
+        runnerLogger.detachAppender(logs);
+        runnerLogger.setAdditive(true);
         logs.stop();
     }
 
@@ -171,11 +192,11 @@ class AgentReplyServiceTest {
      *                   单测用内存实现（不起 Spring、不碰真库）
      */
     private AgentReplyService service(AgentStateStore stateStore) {
-        // 同一个 agentMapper 也交给工具工厂：这一轮的脚本模型不会调 agent_update_persona，
-        // 于是它是个没人碰的 mock；交给工厂而不是另造一个，是为了让"runner 与工具面看的是同一张行"
+        // 同一个 agentMapper 也交给工具工厂：交给工厂而不是另造一个，是为了让"runner 与工具面看的是同一张行"
         // 这件事在对象图上成立（工厂写的那一列与 runner 读的那一列是同一个替身）。
+        // 挂起那条用例正是靠这一点来宣布"权限门在场"：agent_update_persona 一次都没写过这张表。
         return new AgentReplyService(messageWriter, agentMapper, catalog, modelFactory, callLogWriter,
-            new SandboxToolFactory(lifecycle, agentMapper), lifecycle, stateStore);
+            new SandboxToolFactory(lifecycle, agentMapper), lifecycle, stateStore, confirmService);
     }
 
     private static Agent agent() {
@@ -299,6 +320,39 @@ class AgentReplyServiceTest {
         }
     }
 
+    /**
+     * 第一轮提议改自己设定（{@code agent_update_persona}）、第二轮收尾正文的脚本化模型。
+     *
+     * <p>第二轮在"权限表在场"时永远走不到：框架在工具执行之前就 park 住并带着
+     * {@code PERMISSION_ASKING} 返回。它只在门被拆掉那种写法下才被调到，而那一句正文正是
+     * 挂起的一轮不该写进会话的东西（用例里 {@code never()} 那条）。
+     */
+    private static final class PersonaProposalModel implements Model {
+
+        final AtomicInteger calls = new AtomicInteger();
+
+        @Override
+        public Flux<ChatResponse> stream(List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            if (calls.incrementAndGet() == 1) {
+                // content 是入参的 JSON 文本：框架执行工具前校验的是它，不是 input（同 SandboxToolLoopTest）
+                Map<String, Object> args = Map.of("age", 26);
+                ContentBlock toolUse = ToolUseBlock.builder().id("call-persona")
+                    .name(AgentPermissions.PERSONA_TOOL)
+                    .input(args).content(cn.hutool.json.JSONUtil.toJsonStr(args)).build();
+                return Flux.just(ChatResponse.builder().id("r1")
+                    .content(List.of(toolUse)).finishReason("tool_calls").build());
+            }
+            return Flux.just(ChatResponse.builder().id("r2")
+                .content(List.of(TextBlock.builder().text("我把自己改成 26 岁").build()))
+                .finishReason("stop").build());
+        }
+
+        @Override
+        public String getModelName() {
+            return "persona-proposal";
+        }
+    }
+
     @Test
     void 一轮任务里工具真被执行且正文写回会话() {
         stubHistory();
@@ -407,6 +461,49 @@ class AgentReplyServiceTest {
             .toList()).doesNotHaveDuplicates();
         // 清过状态之后第二回合不比第一回合长；不清就是每回合一叠，条数随任务数单调涨
         assertThat(turnTwo).hasSameSizeAs(firstTurn.rounds.get(0));
+    }
+
+    /**
+     * 挂起那一轮的接线（Task 6，也是 Task 4 记在账上的 M4）。
+     *
+     * <p>跑的是<b>真</b>权限门：脚本模型只负责发一次 {@code agent_update_persona} 调用，
+     * park 与 {@code PERMISSION_ASKING} 都由 ReActAgent + PermissionEngine 自己判。于是这一条同时钉住
+     * builder 上 {@code .permissionContext(AgentPermissions.forTask())} 那一行还在——删掉它，上下文就退回
+     * 平凡默认值（{@code PermissionContextState.isTrivial()} 为真 → 框架走轻量路径、整张表不被读，
+     * {@code ReActAgent.evaluatePermissions:3156}），persona 工具于是当场执行。实测这一变异红两处：
+     * 这一条（先红在"卡片没交出去"；把那条按住再跑，"正文写进会话"与"档案表被工具写掉"各红一次），
+     * 以及上面那条钉权限表落库的复用用例。
+     *
+     * <p>另一半是顺序：一次 ASKING 的回复本来就没有正文，挂起认得晚于"模型没有产出正文"那条断言时，
+     * 正常等用户点头的一轮会被记成任务失败——这条用例就先红在那句异常上（RED 阶段的实测输出）。
+     */
+    @Test
+    void 自我设定提议被挂起时交出挂起的调用而不是当成没有正文() {
+        stubHistory();
+        PersonaProposalModel model = new PersonaProposalModel();
+        when(modelFactory.create(any())).thenReturn(model);
+        // 框架在工具执行之前就停了，所以这一轮不该碰沙盒
+        when(lifecycle.currentFor(3L)).thenReturn(null);
+        AgentTask task = task();
+
+        service().run(task);
+
+        ArgumentCaptor<ToolUseBlock> asked = ArgumentCaptor.forClass(ToolUseBlock.class);
+        verify(confirmService).openCard(same(task), any(Agent.class), asked.capture());
+        // 交给账本的就是被 park 住的那一次调用本身：id 与 input 是 Task 8/9 配对恢复的依据，
+        // state=ASKING 则是"框架真的把它拦下来了"的物证，不是 runner 自己猜的
+        assertThat(asked.getValue().getId()).isEqualTo("call-persona");
+        assertThat(asked.getValue().getName()).isEqualTo(AgentPermissions.PERSONA_TOOL);
+        assertThat(asked.getValue().getState()).isEqualTo(ToolCallState.ASKING);
+        assertThat(asked.getValue().getInput()).containsEntry("age", 26);
+        // 挂起就把这一轮收尾掉：不再问模型第二次（那句"我把自己改成 26 岁"是替用户点头的话）
+        assertThat(model.calls.get()).isEqualTo(1);
+
+        // 挂起的一轮不写正文：写出去的那句"我把自己改成 26 岁"是用户还没点头的话
+        verify(messageWriter, never()).append(any(), any(), any(), any(), any(), any());
+        // 门没放行：工具一次都没写过档案表（这条与上一条一起把"ASKING 之后直接执行"钉死）
+        verify(agentMapper, never()).update(any(Agent.class), any());
+        verify(lifecycle, never()).acquire(anyLong(), anyLong(), anyLong());
     }
 
     @Test

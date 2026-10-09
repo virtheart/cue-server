@@ -86,7 +86,7 @@ public class MessageWriter {
      *
      * @param senderType USER / AGENT / SYSTEM
      * @param senderId   按 senderType 分别指向 cue_user.id 或 cue_agent.id；SYSTEM 传 null
-     * @param type       TEXT / IMAGE / FILE / ORDER
+     * @param type       TEXT / IMAGE / FILE / ORDER / AUTHORIZATION
      * @param status     FINAL 定稿；STREAMING 表示还在往里写
      * @return 落库后的文档，含分配到的 seq
      */

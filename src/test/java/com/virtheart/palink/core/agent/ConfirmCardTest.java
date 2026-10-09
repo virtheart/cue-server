@@ -1,0 +1,240 @@
+package com.virtheart.palink.core.agent;
+
+import cn.hutool.json.JSONArray;
+import cn.hutool.json.JSONObject;
+import cn.hutool.json.JSONUtil;
+import com.virtheart.palink.core.model.MessageWriter;
+import com.virtheart.palink.entity.Agent;
+import com.virtheart.palink.entity.AgentTask;
+import com.virtheart.palink.entity.PendingConfirm;
+import com.virtheart.palink.mapper.PendingConfirmMapper;
+import io.agentscope.core.message.ToolUseBlock;
+import org.bson.Document;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
+
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * 卡片内容是从被挂起那次调用的 input 里长出来的，不是模型又描述了一遍。
+ *
+ * <p>为什么钉这个形状：用户在卡上要点头的就是"年纪 25→26"这几行字，它们必须与恢复时框架
+ * 真正执行的那份参数同源。从模型的话里二次生成一份，就是让用户去确认一份和实际执行不同的东西。
+ *
+ * <p>同一层的另外两条：
+ * <ol>
+ *   <li><b>行序固定</b>：{@code ToolUseBlock} 的 input 在框架里会被防御拷贝成一份 HashMap，
+ *       遍历顺序由键的哈希决定。卡片行序跟着它走，同样内容的两次提议就会在端上换个样子。</li>
+ *   <li><b>账本先于卡片</b>：先发消息再插账本时，一旦插入失败，会话里就留下一张点了没反应的卡片，
+ *       而那比少一张卡更糟。这条只能由 {@link ConfirmService#openCard} 的用例钉。</li>
+ * </ol>
+ */
+class ConfirmCardTest {
+
+    /** 卡片消息落进的那个会话（openCard 只把它转给 MessageWriter，不解析它）。 */
+    private static final String CONVERSATION = "6712a3b4c5d6e7f8a9b0c1d2";
+
+    private static Agent agent() {
+        Agent agent = new Agent();
+        agent.setId(1L);
+        agent.setUserId(7L);
+        agent.setName("小联");
+        agent.setGender("FEMALE");
+        agent.setAge(25);
+        agent.setLikes("手冲咖啡");
+        agent.setPersona("话少");
+        return agent;
+    }
+
+    private static AgentTask task() {
+        AgentTask task = new AgentTask();
+        task.setId(7L);
+        task.setAgentId(1L);
+        task.setUserId(7L);
+        task.setConversationId(CONVERSATION);
+        return task;
+    }
+
+    private static JSONObject card(ToolUseBlock block) {
+        return JSONUtil.parseObj(ConfirmService.cardContent(agent(), block, ConfirmStates.PENDING));
+    }
+
+    /** 卡片上那几行的标签，按显示顺序。 */
+    private static List<String> labelsOf(JSONObject card) {
+        JSONArray fields = card.getJSONArray("fields");
+        List<String> labels = new ArrayList<>();
+        for (int i = 0; i < fields.size(); i++) {
+            labels.add(fields.getJSONObject(i).getStr("label"));
+        }
+        return labels;
+    }
+
+    @Test
+    void 卡片只列真被提议改的字段并带上旧值() {
+        JSONObject json = card(new ToolUseBlock("call-1", AgentPermissions.PERSONA_TOOL,
+            Map.of("age", 26, "persona", "话少但会追问")));
+
+        assertThat(json.getStr("toolCallId")).isEqualTo("call-1");
+        assertThat(json.getStr("status")).isEqualTo("PENDING");
+        assertThat(json.getJSONArray("fields")).hasSize(2);
+        assertThat(json.getJSONArray("fields").getJSONObject(0).getStr("label")).isEqualTo("年纪");
+        assertThat(json.getJSONArray("fields").getJSONObject(0).getStr("oldValue")).isEqualTo("25");
+        assertThat(json.getJSONArray("fields").getJSONObject(0).getStr("newValue")).isEqualTo("26");
+        // 没提议的性别不许出现
+        assertThat(json.toString()).doesNotContain("性别");
+    }
+
+    @Test
+    void 性别显示成人看的字而不是枚举值() {
+        JSONObject json = card(new ToolUseBlock("call-2", AgentPermissions.PERSONA_TOOL,
+            Map.of("gender", "MALE")));
+
+        assertThat(json.getJSONArray("fields").getJSONObject(0).getStr("oldValue")).isEqualTo("女");
+        assertThat(json.getJSONArray("fields").getJSONObject(0).getStr("newValue")).isEqualTo("男");
+    }
+
+    @Test
+    void 未知工具挂起时给得出兜底卡而不是白屏() {
+        JSONObject json = card(new ToolUseBlock("call-3", "some_future_tool", Map.of("a", 1)));
+
+        assertThat(json.getStr("toolName")).isEqualTo("some_future_tool");
+        assertThat(json.getJSONArray("fields")).isEmpty();
+        // 兜底不等于假装是 persona：标题里不许出现"设定"
+        assertThat(json.getStr("title")).doesNotContain("设定");
+    }
+
+    /**
+     * 行序由卡片自己定，不由那份 input 的遍历顺序定：内容相同、键的写入顺序相反的两份提议，
+     * 在端上必须是同一张卡。
+     *
+     * <p>两条都写全四项而不是各写两项：{@code ToolUseBlock} 会把传进来的 map 防御拷贝成 HashMap，
+     * 于是"来源顺序"在块内根本不存在，只有键集合决定遍历顺序（实测这四项的哈希序是
+     * persona、gender、age、likes——与这里的期望序不同，所以跟着遍历顺序走的写法会红）。
+     */
+    @Test
+    void 四项全提议时行序固定为性别年纪喜好人格描述() {
+        Map<String, Object> forward = new LinkedHashMap<>();
+        forward.put("gender", "MALE");
+        forward.put("age", 26);
+        forward.put("likes", "夜跑");
+        forward.put("persona", "话少但会追问");
+        Map<String, Object> backward = new LinkedHashMap<>();
+        backward.put("persona", "话少但会追问");
+        backward.put("likes", "夜跑");
+        backward.put("age", 26);
+        backward.put("gender", "MALE");
+
+        assertThat(labelsOf(card(new ToolUseBlock("call-4", AgentPermissions.PERSONA_TOOL, forward))))
+            .containsExactly("性别", "年纪", "喜好", "人格描述");
+        assertThat(labelsOf(card(new ToolUseBlock("call-5", AgentPermissions.PERSONA_TOOL, backward))))
+            .containsExactly("性别", "年纪", "喜好", "人格描述");
+    }
+
+    /** 不认识的那个键不许挤进卡片：用户点头的只能是真会被写进档案的那几行。 */
+    @Test
+    void 混入不认识的键时只出被提议的那一项() {
+        JSONObject json = card(new ToolUseBlock("call-6", AgentPermissions.PERSONA_TOOL,
+            Map.of("age", 26, "some_future_key", "别写进卡片")));
+
+        assertThat(labelsOf(json)).containsExactly("年纪");
+        assertThat(json.toString()).doesNotContain("some_future_key");
+    }
+
+    /**
+     * 标题按"这份调用里有没有被提议的 persona 键"判，不按第一个键判。
+     *
+     * <p>真实的提议总是带着 {@code expect_*} 那几个复核值（{@code PersonaTools} 要求它们），而
+     * {@code expect_persona} 在 input 的哈希序里正好排在 {@code persona} 前面——拿第一个键定标题，
+     * 同一份内容就会在"想更新自己的设定"和"想执行一个操作"之间来回跳。
+     */
+    @Test
+    void 带着expect_复核值的提议标题仍说改设定() {
+        JSONObject json = card(new ToolUseBlock("call-7", AgentPermissions.PERSONA_TOOL,
+            Map.of("persona", "话少但会追问", "expect_persona", "话少")));
+
+        assertThat(json.getStr("title")).isEqualTo("「小联」想更新自己的设定");
+        assertThat(labelsOf(json)).containsExactly("人格描述");
+    }
+
+    /**
+     * {@code PersonaTools} 把 null 当"这一项不改"，卡片跟着同一个口径：
+     * 列出"年纪：25 →（空）"就是让用户去点头一件什么都不会发生的事。
+     */
+    @Test
+    void 值为null的键不算被提议() {
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("age", null);
+        input.put("persona", "话少但会追问");
+        JSONObject json = card(new ToolUseBlock("call-8", AgentPermissions.PERSONA_TOOL, input));
+
+        assertThat(labelsOf(json)).containsExactly("人格描述");
+    }
+
+    @Test
+    void openCard先落账本再发卡片并回填messageId() {
+        PendingConfirmMapper mapper = mock(PendingConfirmMapper.class);
+        MessageWriter writer = mock(MessageWriter.class);
+        ObjectId cardId = new ObjectId();
+        when(writer.append(any(), any(), any(), any(), any(), any())).thenReturn(new Document("_id", cardId));
+        LocalDateTime before = LocalDateTime.now();
+
+        PendingConfirm row = new ConfirmService(mapper, writer)
+            .openCard(task(), agent(), new ToolUseBlock("call-9", AgentPermissions.PERSONA_TOOL,
+                Map.of("age", 26)));
+        LocalDateTime after = LocalDateTime.now();
+
+        // 顺序本身：插入 → 发消息 → 回填。把 insert 挪到 append 之后，这一条就红
+        InOrder ordered = inOrder(mapper, writer);
+        ordered.verify(mapper).insert(any(PendingConfirm.class));
+        ordered.verify(writer).append(eq(CONVERSATION), eq("AGENT"), eq(1L), eq("AUTHORIZATION"),
+            anyString(), eq("FINAL"));
+        ordered.verify(mapper).updateById(any(PendingConfirm.class));
+
+        assertThat(row.getConversationId()).isEqualTo(CONVERSATION);
+        assertThat(row.getAgentId()).isEqualTo(1L);
+        assertThat(row.getUserId()).isEqualTo(7L);
+        assertThat(row.getToolCallId()).isEqualTo("call-9");
+        assertThat(row.getToolName()).isEqualTo(AgentPermissions.PERSONA_TOOL);
+        assertThat(row.getStatus()).isEqualTo("PENDING");
+        // 30 分钟用字面量而不是 ConfirmPolicy 的引用：那个常量被改小时这条要能响（TTL 是 Task 10 回收器的口径）
+        assertThat(row.getExpiresAt()).isBetween(before.plusMinutes(30), after.plusMinutes(30));
+        assertThat(row.getMessageId()).isEqualTo(cardId.toHexString());
+
+        // 恢复时框架按 ToolUseBlock.id 配对，所以 proposed 存的是整块而不是"参数"（Task 9 读的就是这三键）
+        JSONObject proposed = JSONUtil.parseObj(row.getProposed());
+        assertThat(proposed.getStr("id")).isEqualTo("call-9");
+        assertThat(proposed.getStr("name")).isEqualTo(AgentPermissions.PERSONA_TOOL);
+        assertThat(proposed.getJSONObject("input").getInt("age")).isEqualTo(26);
+    }
+
+    /** 账本写不进去就不许发消息：反过来留下的是一张点了没反应的卡片。 */
+    @Test
+    void 账本插入失败时会话里不许留下卡片消息() {
+        PendingConfirmMapper mapper = mock(PendingConfirmMapper.class);
+        MessageWriter writer = mock(MessageWriter.class);
+        when(mapper.insert(any(PendingConfirm.class))).thenThrow(new IllegalStateException("写不进去"));
+
+        assertThatThrownBy(() -> new ConfirmService(mapper, writer).openCard(task(), agent(),
+            new ToolUseBlock("call-10", AgentPermissions.PERSONA_TOOL, Map.of("age", 26))))
+            .isInstanceOf(IllegalStateException.class);
+
+        verify(writer, never()).append(any(), any(), any(), any(), any(), any());
+        verify(mapper, never()).updateById(any(PendingConfirm.class));
+    }
+}

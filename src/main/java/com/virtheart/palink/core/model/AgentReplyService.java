@@ -4,6 +4,7 @@ import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.virtheart.palink.core.agent.AgentPermissions;
 import com.virtheart.palink.core.agent.AgentRunner;
+import com.virtheart.palink.core.agent.ConfirmService;
 import com.virtheart.palink.core.agent.SandboxCallContext;
 import com.virtheart.palink.core.agent.SandboxToolFactory;
 import com.virtheart.palink.core.sandbox.SandboxLifecycle;
@@ -13,11 +14,15 @@ import com.virtheart.palink.entity.Sandbox;
 import com.virtheart.palink.mapper.AgentMapper;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ToolCallState;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.tool.Toolkit;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.springframework.beans.factory.annotation.Value;
@@ -56,6 +61,7 @@ import java.util.List;
  * 超时不是坏结局：轮询线程拿到 Reactor 的 "Timeout on blocking read"，任务落 FAILED，
  * 沙盒在 {@code finally} 里以空串停止——这一整条由回归测试钉住（约 1 秒的截止时间跑同一组断言）。
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class AgentReplyService implements AgentRunner {
@@ -100,6 +106,9 @@ public class AgentReplyService implements AgentRunner {
     /** 跨任务复用的会话状态存储：授权挂起态要活到用户点卡片那一刻（Task 3）。 */
     private final AgentStateStore stateStore;
 
+    /** 挂起那一半的去向：账本一行 + 会话里一张卡（Task 6）。 */
+    private final ConfirmService confirmService;
+
     /**
      * 跑一轮：取历史 → 带着 sandbox_* 工具跑 ReAct → 把正文写回会话 → 任务边界停沙盒。
      *
@@ -124,8 +133,13 @@ public class AgentReplyService implements AgentRunner {
      * 的状态，模型看到的就是 {@code HISTORY_LIMIT} 条 Mongo 历史——恢复回合（Task 9）不能清，理由写在
      * 那一行上面。
      *
+     * <p>挂起的那一轮不写正文：模型提议改自己的设定时，权限表把那次调用 park 住
+     * （{@code GenerateReason.PERMISSION_ASKING}），这里把它交给 {@link ConfirmService} 落成
+     * 账本一行 + 会话里一张卡就收尾。那是"正在等用户点头"，既不是失败也不是"跑完但没内容"，
+     * 所以认挂起的那一段排在正文断言之前。
+     *
      * @param task 已置 RUNNING 的任务行
-     * @throws IllegalStateException 智能体不存在，或模型没有产出正文
+     * @throws IllegalStateException 智能体不存在、模型没有产出正文，或框架报了挂起却没给出挂起的调用
      */
     @Override
     public void run(AgentTask task) {
@@ -191,6 +205,23 @@ public class AgentReplyService implements AgentRunner {
                 .sessionId(task.getConversationId())
                 .userId(String.valueOf(task.getUserId()))
                 .build()).block(Duration.ofSeconds(clampReplyTimeoutSeconds(replyTimeoutSeconds)));
+
+            // 挂起必须先认，赶在"模型没产出正文"那条断言之前：一次 ASKING 的回复本来就没有正文，
+            // 顺序写反了就是把"正常等用户点头"记成任务失败。
+            if (reply != null && reply.getGenerateReason() == GenerateReason.PERMISSION_ASKING) {
+                List<ToolUseBlock> asking = reply.getContentBlocks(ToolUseBlock.class).stream()
+                    .filter(block -> block.getState() == ToolCallState.ASKING).toList();
+                if (asking.isEmpty()) {
+                    // 框架说挂起了却没说挂的是哪个调用：卡片发不出去，用户永远等不到，
+                    // 落成 FAILED 比静默"成功但没卡片"好
+                    throw new IllegalStateException("PERMISSION_ASKING 但上下文里没有 ASKING 调用");
+                }
+                for (ToolUseBlock block : asking) {
+                    confirmService.openCard(task, agent, block);
+                }
+                log.info("本轮挂起等确认 agent={} 卡片数={}", task.getAgentId(), asking.size());
+                return;
+            }
 
             String text = reply == null ? null : reply.getTextContent();
             if (StrUtil.isBlank(text)) {
