@@ -20,6 +20,7 @@ import com.virtheart.palink.core.sandbox.SandboxStates;
 import com.virtheart.palink.core.sandbox.SandboxUnavailableException;
 import com.virtheart.palink.entity.Agent;
 import com.virtheart.palink.entity.Sandbox;
+import com.virtheart.palink.mapper.AgentMapper;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
@@ -187,10 +188,13 @@ class SandboxToolsTest {
         onlyRead.setId(3L);
         onlyRead.setToolsAllow("sandbox_read_file");
 
-        Toolkit toolkit = new SandboxToolFactory(lifecycle).forTask(onlyRead,
-            new SandboxCallContext(3L, 1L, 7L, "665f0c"));
+        Toolkit toolkit = new SandboxToolFactory(lifecycle, mock(AgentMapper.class))
+            .forTask(onlyRead, new SandboxCallContext(3L, 1L, 7L, "665f0c"));
 
-        assertThat(toolkit.getToolNames()).containsExactly("sandbox_read_file");
+        // 白名单只摘沙盒那四个：改自己设定不吃 tools_allow（spec §0 决定 5），所以它一直都在名单里。
+        // 仍是整集合断言：除了这两条，多一个少一个都红。
+        assertThat(toolkit.getToolNames()).containsExactlyInAnyOrder(
+            "sandbox_read_file", AgentPermissions.PERSONA_TOOL);
     }
 
     @Test

@@ -10,6 +10,7 @@ import com.virtheart.palink.core.sandbox.SandboxLifecycle;
 import com.virtheart.palink.core.sandbox.SandboxStates;
 import com.virtheart.palink.entity.Agent;
 import com.virtheart.palink.entity.Sandbox;
+import com.virtheart.palink.mapper.AgentMapper;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.ContentBlock;
@@ -238,7 +239,7 @@ class SandboxToolLoopTest {
         when(lifecycle.exec(any(Sandbox.class), anyString(), any())).thenReturn(new ExecResult(0, "42", "", false));
 
         ScriptedModel model = new ScriptedModel();
-        Toolkit toolkit = new SandboxToolFactory(lifecycle)
+        Toolkit toolkit = new SandboxToolFactory(lifecycle, mock(AgentMapper.class))
             .forTask(agent(), new SandboxCallContext(3L, 1L, 7L, "665f0c"));
         try (ReActAgent reactAgent = ReActAgent.builder()
             .name("palink-agent-3")
@@ -272,10 +273,13 @@ class SandboxToolLoopTest {
         Agent denied = agent();
         denied.setToolsDeny("sandbox_exec,sandbox_write_file,sandbox_read_file,sandbox_list_files");
 
-        Toolkit toolkit = new SandboxToolFactory(lifecycle).forTask(denied,
-            new SandboxCallContext(3L, 1L, 7L, "665f0c"));
+        Toolkit toolkit = new SandboxToolFactory(lifecycle, mock(AgentMapper.class))
+            .forTask(denied, new SandboxCallContext(3L, 1L, 7L, "665f0c"));
 
-        assertThat(toolkit.getToolNames()).isEmpty();
+        // 名单从"空"变成"只剩自我设定那一条"：四个 sandbox_* 都能被 tools_deny 摘掉，
+        // 而 agent_update_persona 不吃白名单（spec §0 决定 5，它是 Agent 的自带能力）。
+        // 这里仍是整集合断言——多注册或漏注册任何一条都红。
+        assertThat(toolkit.getToolNames()).containsExactlyInAnyOrder(AgentPermissions.PERSONA_TOOL);
     }
 
     @Test
@@ -284,7 +288,7 @@ class SandboxToolLoopTest {
         when(lifecycle.acquire(anyLong(), anyLong(), anyLong())).thenReturn(running());
         when(lifecycle.exec(any(Sandbox.class), anyString(), any())).thenReturn(new ExecResult(0, "42", "", false));
 
-        Toolkit toolkit = new SandboxToolFactory(lifecycle)
+        Toolkit toolkit = new SandboxToolFactory(lifecycle, mock(AgentMapper.class))
             .forTask(agent(), new SandboxCallContext(3L, 1L, 7L, "665f0c"));
         try (ReActAgent reactAgent = ReActAgent.builder()
             .name("palink-agent-3")
@@ -331,7 +335,7 @@ class SandboxToolLoopTest {
             return new FileContent("ok", false);
         });
 
-        Toolkit toolkit = new SandboxToolFactory(lifecycle)
+        Toolkit toolkit = new SandboxToolFactory(lifecycle, mock(AgentMapper.class))
             .forTask(agent(), new SandboxCallContext(3L, 1L, 7L, "665f0c"));
         try (ReActAgent reactAgent = ReActAgent.builder()
             .name("palink-agent-3")
@@ -364,7 +368,7 @@ class SandboxToolLoopTest {
         // 懒取的另一半：这一轮压根没碰工具（纯聊天），沙盒一次都不该取——那正是"别为可能用到建 Pod"
         SandboxLifecycle lifecycle = mock(SandboxLifecycle.class);
 
-        Toolkit toolkit = new SandboxToolFactory(lifecycle)
+        Toolkit toolkit = new SandboxToolFactory(lifecycle, mock(AgentMapper.class))
             .forTask(agent(), new SandboxCallContext(3L, 1L, 7L, "665f0c"));
         try (ReActAgent reactAgent = ReActAgent.builder()
             .name("palink-agent-3")

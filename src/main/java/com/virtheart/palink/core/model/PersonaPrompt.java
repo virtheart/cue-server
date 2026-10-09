@@ -19,7 +19,10 @@ import java.util.List;
 public final class PersonaPrompt {
 
     /**
-     * 工具名写死在这里，与 {@code PersonaTools} 的 {@code @Tool(name = ...)} 必须一致（测试钉住）。
+     * 工具名以字面量写在这里，而它的权威是 {@code AgentPermissions.PERSONA_TOOL}：
+     * {@code PersonaTools} 的 {@code @Tool(name = ...)} 引用的就是那个常量，不是另一处字面量。
+     * 两头的漂移各有一条断言钉着——{@code AgentPermissionsTest} 比这句契约与那个常量，
+     * {@code PersonaToolsTest} 比 {@code @Tool} 上实际登记的名字与同一个常量。
      *
      * <p>包级私有：外部包要核对这句契约，走公开的 {@code compose}——那才是模型真读到的文本；
      * 为了别的包读常量而放开可见性，等于让一个生产代码的形态由测试的位置决定。

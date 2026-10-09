@@ -171,8 +171,11 @@ class AgentReplyServiceTest {
      *                   单测用内存实现（不起 Spring、不碰真库）
      */
     private AgentReplyService service(AgentStateStore stateStore) {
+        // 同一个 agentMapper 也交给工具工厂：这一轮的脚本模型不会调 agent_update_persona，
+        // 于是它是个没人碰的 mock；交给工厂而不是另造一个，是为了让"runner 与工具面看的是同一张行"
+        // 这件事在对象图上成立（工厂写的那一列与 runner 读的那一列是同一个替身）。
         return new AgentReplyService(messageWriter, agentMapper, catalog, modelFactory, callLogWriter,
-            new SandboxToolFactory(lifecycle), lifecycle, stateStore);
+            new SandboxToolFactory(lifecycle, agentMapper), lifecycle, stateStore);
     }
 
     private static Agent agent() {
@@ -387,7 +390,8 @@ class AgentReplyServiceTest {
         // 除了这里没有任何用例能看见差别（沙盒工具靠 ALLOW 直接执行，行为一模一样）。
         // 同时也是 `AgentReplyService` 那段注释里"首次就写全、恢复回合沿用库里那份"的唯一证据：
         // Task 9 的恢复读的就是这一格，今天不钉，等它出错已经隔了六个任务。
-        // 按值比就够：PermissionContextState.equals 比 mode + 三张表，而 build 出来的表是冻结副本。
+        // 按值比就够：PermissionContextState.equals 比的是五样——mode、workingDirectories
+        // 与 allow/deny/ask 三张表（PermissionContextState.java:169-173），而 build 出来的表是冻结副本。
         assertThat(saved.getAllValues()).allSatisfy(state ->
             assertThat(((AgentState) state).getPermissionContext())
                 .isEqualTo(AgentPermissions.forTask()));

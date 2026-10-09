@@ -36,7 +36,8 @@ public final class AgentPermissions {
 
     /**
      * @return 每个任务都一样的权限上下文（无状态，可以每次新建；build 完的表是冻结的副本，
-     *         两个实例按值相等——{@code PermissionContextState.equals} 比 mode + 三张表）
+     *         两个实例按值相等——{@code PermissionContextState.equals} 比五样：mode、
+     *         workingDirectories 与 allow/deny/ask 三张表（{@code PermissionContextState.java:169-173}））
      */
     public static PermissionContextState forTask() {
         return PermissionContextState.builder()
