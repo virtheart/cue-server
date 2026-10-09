@@ -16,7 +16,7 @@ import java.util.TimeZone;
  * 注册在 {@code META-INF/spring.factories}，所以 {@code main()} 与 {@code @SpringBootTest} 吃的是同一份。
  *
  * <p>同一个键还管着另外两处（{@code application.yaml} 里指过来）：
- * JDBC 的 {@code connectionTimeZone=…&forceConnectionTimeZoneToSession=true}（每条连接把会话
+ * Hikari 的 {@code connection-init-sql: "SET time_zone = '${palink.time-zone}'"}（每条连接把会话
  * {@code time_zone} 设成同一区，{@code NOW(3)}/DEFAULT {@code CURRENT_TIMESTAMP} 于是与 Java 同口径），
  * 以及 {@code spring.jackson.time-zone}（对外序列化）。
  *
