@@ -30,7 +30,7 @@ public class MessageVO {
     @Schema(description = "内容类型：TEXT 正文、IMAGE 图文、FILE 文件、ORDER 卡片")
     private String type;
 
-    @Schema(description = "TEXT 是正文本身；其它类型是 JSON 对象字符串")
+    @Schema(description = "TEXT 是正文本身；IMAGE/FILE 是含 key 的 JSON 对象字符串，出口会补一条会过期的 url；其它类型是 JSON 对象字符串")
     private String content;
 
     @Schema(description = "状态：STREAMING 生成中、FINAL 已定稿、FAILED 失败")

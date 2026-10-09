@@ -22,8 +22,11 @@ public class UserVO {
     private String username;
     private String nickname;
 
-    /** 可直接显示的头像地址，由 {@link AvatarView} 从对象 key 展开。 */
+    /** 可直接显示的头像地址，由 {@link AvatarView} 从对象 key 现签，会过期，别存。 */
     private String avatar;
+
+    /** 头像的对象 key；端上拿它当图片缓存键（地址每次响应都不同，用地址当键就命不中盘缓存）。 */
+    private String avatarKey;
 
     private String email;
     private String phone;
@@ -43,6 +46,7 @@ public class UserVO {
         vo.setUsername(user.getUsername());
         vo.setNickname(user.getNickname());
         vo.setAvatar(view.url(user.getAvatar()));
+        vo.setAvatarKey(view.key(user.getAvatar()));
         vo.setEmail(user.getEmail());
         vo.setPhone(user.getPhone());
         vo.setStatus(user.getStatus());

@@ -98,7 +98,7 @@ public class MessageWriter {
         Date now = new Date();
         // digest 先算进局部变量：会话行的 lastDigest 与事件里的 digest 必须是同一份——
         // 分两处 inline 各调一次 digest(content)，就是在等两套截断规则悄悄漂移（"一份口径只活在一个地方"）。
-        String digest = digest(content);
+        String digest = digest(type, content);
         Document conversation = conversations().findOneAndUpdate(eq("_id", cid),
             combine(inc("nextSeq", 1L),
                 set("lastMessageAt", now),
@@ -148,9 +148,15 @@ public class MessageWriter {
     }
 
     /**
-     * 摘要：换行压成空格再截断，否则列表行会被一条长消息撑高。
+     * 摘要：文本换行压成空格再截断，否则列表行会被一条长消息撑高。
+     *
+     * <p>非文本一律空串：那类 content 是个 JSON 对象，截出来的半截 key 既没人显示也不该留在会话行里，
+     * 端上是按 {@code lastType} 出本地化文案的（图片/文件/卡片各有各的说法）。
      */
-    private static String digest(String content) {
+    private static String digest(String type, String content) {
+        if (!"TEXT".equals(type)) {
+            return "";
+        }
         return StrUtil.maxLength(StrUtil.nullToEmpty(content).replace("\n", " "), DIGEST_MAX);
     }
 }

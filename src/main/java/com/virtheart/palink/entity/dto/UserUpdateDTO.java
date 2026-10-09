@@ -19,9 +19,9 @@ public class UserUpdateDTO {
     @Size(max = 64, message = "长度不能超过 64")
     private String nickname;
 
-    // 上限跟着列宽走（cue_user.avatar 是 VARCHAR(255)，见 sql/cue_user.sql）：留 512 时 256~512 字符的值
+    // 上限跟着列宽走（cue_user.avatar 是 VARCHAR(255)，见 db/migration/V1__baseline.sql）：留 512 时 256~512 字符的值
     // 能过 Bean Validation，到写库那一步才被 MySQL 按"Data too long"顶回来（严格模式下是 1406），
-    // 校验面比列宽还松等于把 400 变成 500。迁移脚本 sql/migration/2026_10_06_avatar_not_null.sql 收的就是这一列。
+    // 校验面比列宽还松等于把 400 变成 500。这一列的 NOT NULL 终态已经收进 V1 基线。
     @Size(max = 255, message = "长度不能超过 255")
     private String avatar;
 

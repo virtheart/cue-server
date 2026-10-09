@@ -14,8 +14,13 @@ spring:
     password: ${MYSQL_PASSWORD}
     hikari:
       connection-init-sql: "SET time_zone = '${palink.time-zone}'"
+  flyway:
+    # 本地库在 Flyway 之前就有表且没有版本表，不 baseline 会当场撞已存在的表；远端空库不走这条路，直接执行 V1。
+    baseline-on-migrate: true
   mongodb:
-    uri: "mongodb://${MONGO_USERNAME}:${MONGO_PASSWORD}@127.0.0.1:27017/${MONGO_DATABASE}?authSource=admin"
+    # 主机与 authSource 都留了变量：本地 compose 的 mongo 用户建在 admin 库，线上那个 cue 用户建在应用库，
+    # 写死任何一个值都会在另一边炸（认证失败会直接顶掉启动，因为 ensureIndexes 不吞异常）。
+    uri: "mongodb://${MONGO_USERNAME}:${MONGO_PASSWORD}@${MONGO_HOST:127.0.0.1}:27017/${MONGO_DATABASE}?authSource=${MONGO_AUTH_SOURCE:admin}"
   data:
     redis:
       host: 127.0.0.1
@@ -37,13 +42,15 @@ spring:
       pool:
         size: 2
 
-############## RustFS（S3 兼容对象存储） ##############
-rustfs:
-  endpoint: ${RUSTFS_ENDPOINT:https://oss.virtheart.com}
-  bucket: ${RUSTFS_BUCKET:cue}
-  region: ${RUSTFS_REGION:us-east-1}
-  access-key: ${RUSTFS_ACCESS_KEY:}
-  secret-key: ${RUSTFS_SECRET_KEY:}
+############## 对象存储（键名不带厂商名：换存储服务只改这里与 .env，代码与库里都不留访问域名） ##############
+storage:
+  endpoint: ${STORAGE_ENDPOINT:https://palink.cdn.virtheart.com}
+  bucket: ${STORAGE_BUCKET:vh-palink}
+  region: ${STORAGE_REGION:z2}
+  access-key: ${STORAGE_ACCESS_KEY:}
+  secret-key: ${STORAGE_SECRET_KEY:}
+  avatar-ttl: ${STORAGE_AVATAR_TTL:7d}
+  content-ttl: ${STORAGE_CONTENT_TTL:1h}
 
 ############## 个推（服务端推送凭据，不下发客户端） ##############
 getui:

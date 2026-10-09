@@ -22,8 +22,11 @@ public class ConversationVO {
     @Schema(description = "对端 Agent 名称")
     private String agentName;
 
-    @Schema(description = "对端 Agent 头像直链")
+    @Schema(description = "对端 Agent 头像地址，现签、会过期")
     private String agentAvatar;
+
+    @Schema(description = "对端 Agent 头像的对象 key，端上拿它当图片缓存键")
+    private String agentAvatarKey;
 
     @Schema(description = "已分配的最大序号，客户端把它当游标存着")
     private Long lastSeq;

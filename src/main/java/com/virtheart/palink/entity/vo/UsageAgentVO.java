@@ -19,8 +19,11 @@ public class UsageAgentVO {
     @Schema(description = "智能体名称；cue_agent 里找不到这一行时为 —")
     private String name;
 
-    @Schema(description = "头像直链，由对象 key 展开；无头像或 Agent 行缺失时为空")
+    @Schema(description = "头像地址，由对象 key 现签、会过期；无头像或 Agent 行缺失时为空")
     private String avatar;
+
+    @Schema(description = "头像的对象 key，端上拿它当图片缓存键")
+    private String avatarKey;
 
     @Schema(description = "该智能体的总 token：SUM(total_tokens)")
     private long total;

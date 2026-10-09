@@ -7,7 +7,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.github.yulichang.base.MPJBaseServiceImpl;
 import com.github.yulichang.wrapper.MPJLambdaWrapper;
 import com.virtheart.palink.core.exception.BizException;
-import com.virtheart.palink.core.file.AvatarKeys;
+import com.virtheart.palink.core.file.ObjectKeys;
 import com.virtheart.palink.core.file.AvatarView;
 import com.virtheart.palink.core.file.DefaultAvatar;
 import com.virtheart.palink.core.security.BuiltInRole;
@@ -23,6 +23,7 @@ import com.virtheart.palink.entity.User;
 import com.virtheart.palink.entity.UserRole;
 import com.virtheart.palink.mapper.UserMapper;
 import com.virtheart.palink.mapper.UserRoleMapper;
+import com.virtheart.palink.service.BuiltinAvatarService;
 import com.virtheart.palink.service.RoleService;
 import com.virtheart.palink.service.UserService;
 import lombok.RequiredArgsConstructor;
@@ -69,6 +70,9 @@ public class UserServiceImpl extends MPJBaseServiceImpl<UserMapper, User> implem
 
     private final DefaultAvatar defaultAvatar;
 
+    /** 系统内置头像登记表：建号时允许直接引用内置段（{@code /init} 不给管理员传头像就走这条路）。 */
+    private final BuiltinAvatarService builtinAvatarService;
+
     /**
      * 建号与授角色写两张表，必须在同一事务里：中途失败会留下一个没有任何角色的账号，
      * 它登得进来却什么都做不了，而且注册接口会告诉调用方"已被占用"，没法重试。
@@ -85,7 +89,8 @@ public class UserServiceImpl extends MPJBaseServiceImpl<UserMapper, User> implem
         User user = new User();
         user.setUsername(dto.getUsername());
         user.setPassword(PASSWORD_ENCODER.encode(dto.getPassword()));
-        user.setAvatar(generateAvatar ? "" : AvatarKeys.requireUploaded(dto.getAvatar()));
+        user.setAvatar(generateAvatar ? "" : ObjectKeys.requireUploadedOrBuiltin(dto.getAvatar(),
+                builtinAvatarService::registered));
         user.setNickname(blankToNull(dto.getNickname()));
         user.setEmail(blankToNull(dto.getEmail()));
         user.setPhone(blankToNull(dto.getPhone()));
@@ -162,7 +167,7 @@ public class UserServiceImpl extends MPJBaseServiceImpl<UserMapper, User> implem
         // 命名空间认的是操作者（operatorId）而不是被改的那一行：/file/upload 只按调用者分目录，
         // 管理员替别人改头像时用的是自己上传得到的 key（与 AgentServiceImpl.updateInfo 同一口径）。
         if (StringUtils.hasText(dto.getAvatar())) {
-            update.setAvatar(AvatarKeys.requireOwned(dto.getAvatar(), operatorId));
+            update.setAvatar(ObjectKeys.requireOwned(dto.getAvatar(), operatorId));
         }
         update.setEmail(blankToNull(dto.getEmail()));
         update.setPhone(blankToNull(dto.getPhone()));
@@ -184,7 +189,7 @@ public class UserServiceImpl extends MPJBaseServiceImpl<UserMapper, User> implem
         getRequired(userId);
         User update = new User();
         update.setId(userId);
-        update.setAvatar(AvatarKeys.requireOwned(dto.getAvatar(), userId));
+        update.setAvatar(ObjectKeys.requireOwned(dto.getAvatar(), userId));
         updateById(update);
         return getRequired(userId);
     }

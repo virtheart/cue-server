@@ -3,7 +3,8 @@ package com.virtheart.palink.service.impl;
 import com.virtheart.palink.core.exception.BizException;
 import com.virtheart.palink.core.file.AvatarView;
 import com.virtheart.palink.core.file.DefaultAvatar;
-import com.virtheart.palink.core.file.ObjectUrl;
+import com.virtheart.palink.core.file.StorageProperties;
+import com.virtheart.palink.core.file.StubObjectStore;
 import com.virtheart.palink.core.security.RoleCache;
 import com.virtheart.palink.entity.User;
 import com.virtheart.palink.entity.dto.ProfileUpdateDTO;
@@ -11,6 +12,7 @@ import com.virtheart.palink.entity.dto.RegisterDTO;
 import com.virtheart.palink.entity.dto.UserUpdateDTO;
 import com.virtheart.palink.mapper.UserMapper;
 import com.virtheart.palink.mapper.UserRoleMapper;
+import com.virtheart.palink.service.BuiltinAvatarService;
 import com.virtheart.palink.service.RoleService;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validation;
@@ -20,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.time.Duration;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -74,9 +77,12 @@ class UserServiceImplTest {
     void setUp() {
         userMapper = mock(UserMapper.class);
         defaultAvatar = mock(DefaultAvatar.class);
+        StorageProperties storage = new StorageProperties();
+        storage.setAvatarTtl(Duration.ofDays(7));
+        storage.setContentTtl(Duration.ofHours(1));
         service = new UserServiceImpl(mock(RoleService.class), mock(UserRoleMapper.class), mock(RoleCache.class),
             // updateInfo 不展头像，给个真对象就行，省得再引一层 mock
-            new AvatarView(new ObjectUrl("https://oss.example.com", "cue")), defaultAvatar);
+            new AvatarView(new StubObjectStore(), storage), defaultAvatar, mock(BuiltinAvatarService.class));
         ReflectionTestUtils.setField(service, "baseMapper", userMapper);
         // getRequired(id) 只问这一行存在与否
         when(userMapper.selectById(TARGET_ID)).thenReturn(new User());
@@ -128,7 +134,7 @@ class UserServiceImplTest {
     void 管理员拿别人命名空间的key落库前就被拒() {
         assertThatThrownBy(() -> service.updateInfo(TARGET_ID, ADMIN_ID, dtoWithAvatar("users/20/202610/a.png")))
             .isInstanceOf(BizException.class)
-            .hasMessageContaining("头像");
+            .hasMessageContaining("本人上传得到的对象 key");
         verify(userMapper, never()).updateById(any(User.class));
     }
 

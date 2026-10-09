@@ -87,6 +87,7 @@ public class UsageServiceImpl implements UsageService {
         vo.setName(row.name() == null ? NAME_MISSING : row.name());
         // 缺行与空头像在这里合流：avatarView 对 null/空串都回 null，端上画占位
         vo.setAvatar(avatarView.url(row.avatar()));
+        vo.setAvatarKey(avatarView.key(row.avatar()));
         vo.setTotal(row.total());
         vo.setInput(row.input());
         vo.setOutput(row.output());

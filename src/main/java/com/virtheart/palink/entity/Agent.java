@@ -30,11 +30,11 @@ public class Agent {
     private String name;
 
     /**
-     * 头像：本桶的对象 key（{@code users/{userId}/…}），不是地址——"对象 key 或应用内路径"那种旧形态
-     * 已经被 {@code AvatarKeys} 从写入侧排除，对外展示时由服务端展成 URL。
+     * 头像：本桶的对象 key（用户自传的 {@code users/{userId}/…}，或平台内置的 {@code system/avatars/…}），
+     * 不是地址——"对象 key 或应用内路径"那种旧形态已经被 {@code ObjectKeys} 从写入侧排除。
      *
-     * <p>存引用而不是存二进制——列表页要一次拉几十行，图片本身走桶的公有直链取（桶已放开匿名 GetObject，
-     * 不是临时签名）。列 NOT NULL，回填完成前的历史行里仍可能是整条外链。
+     * <p>存引用而不是存地址：桶是私有的，能打开的链接带签名且会过期，落库就是埋一颗定时失效的数据。
+     * 展示时由服务端在出口现签（{@code AvatarView}）。列 NOT NULL，空串=还没有头像。
      */
     private String avatar;
 

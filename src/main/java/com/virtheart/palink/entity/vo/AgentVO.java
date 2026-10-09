@@ -20,8 +20,11 @@ public class AgentVO {
     private Long id;
     private String name;
 
-    /** 可直接显示的头像地址，由 {@link AvatarView} 从对象 key 展开。 */
+    /** 可直接显示的头像地址，由 {@link AvatarView} 从对象 key 现签，会过期，别存。 */
     private String avatar;
+
+    /** 头像的对象 key；端上拿它当图片缓存键。 */
+    private String avatarKey;
 
     private String systemPrompt;
     private String toolsAllow;
@@ -40,6 +43,7 @@ public class AgentVO {
         vo.setId(agent.getId());
         vo.setName(agent.getName());
         vo.setAvatar(view.url(agent.getAvatar()));
+        vo.setAvatarKey(view.key(agent.getAvatar()));
         vo.setSystemPrompt(agent.getSystemPrompt());
         vo.setToolsAllow(agent.getToolsAllow());
         vo.setToolsDeny(agent.getToolsDeny());

@@ -5,14 +5,15 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.github.yulichang.base.MPJBaseServiceImpl;
 import com.virtheart.palink.core.exception.BizException;
-import com.virtheart.palink.core.file.AvatarKeys;
 import com.virtheart.palink.core.file.AvatarView;
+import com.virtheart.palink.core.file.ObjectKeys;
 import com.virtheart.palink.entity.Agent;
 import com.virtheart.palink.entity.dto.AgentCreateDTO;
 import com.virtheart.palink.entity.dto.AgentUpdateDTO;
 import com.virtheart.palink.entity.vo.AgentVO;
 import com.virtheart.palink.mapper.AgentMapper;
 import com.virtheart.palink.service.AgentService;
+import com.virtheart.palink.service.BuiltinAvatarService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -33,6 +34,9 @@ public class AgentServiceImpl extends MPJBaseServiceImpl<AgentMapper, Agent> imp
 
     /** 头像 key → 可显示地址，只在换成 {@link AgentVO} 的那一处用到。 */
     private final AvatarView avatarView;
+
+    /** 内置头像登记表：Agent 允许引用 {@code system/avatars/} 下的图，引用前必须在这张表里查得到。 */
+    private final BuiltinAvatarService builtinAvatarService;
 
     @Override
     public IPage<AgentVO> page(Long userId, String name, String status, long current, long size) {
@@ -62,7 +66,7 @@ public class AgentServiceImpl extends MPJBaseServiceImpl<AgentMapper, Agent> imp
         Agent agent = new Agent();
         agent.setUserId(userId);
         agent.setName(dto.getName());
-        agent.setAvatar(AvatarKeys.requireOwned(dto.getAvatar(), userId));
+        agent.setAvatar(ObjectKeys.requireOwnedOrBuiltin(dto.getAvatar(), userId, builtinAvatarService::registered));
         agent.setSystemPrompt(dto.getSystemPrompt());
         agent.setToolsAllow(dto.getToolsAllow());
         agent.setToolsDeny(dto.getToolsDeny());
@@ -79,7 +83,8 @@ public class AgentServiceImpl extends MPJBaseServiceImpl<AgentMapper, Agent> imp
             agent.setName(dto.getName());
         }
         if (StringUtils.hasText(dto.getAvatar())) {
-            agent.setAvatar(AvatarKeys.requireOwned(dto.getAvatar(), userId));
+            agent.setAvatar(ObjectKeys.requireOwnedOrBuiltin(dto.getAvatar(), userId,
+                    builtinAvatarService::registered));
         }
         if (dto.getSystemPrompt() != null) {
             agent.setSystemPrompt(dto.getSystemPrompt());

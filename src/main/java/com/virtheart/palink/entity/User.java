@@ -42,11 +42,12 @@ public class User {
     private String nickname;
 
     /**
-     * 头像：本桶的对象 key（{@code users/{userId}/…}），不是地址——对外展示时才由服务端展成 URL。
+     * 头像：本桶的对象 key（{@code users/{userId}/…}），不是地址——桶私有，能打开的链接带签名且会过期，
+     * 只该出现在响应的 {@code avatar} 字段里，落库就是埋一颗定时失效的数据。
      *
      * <p>列 NOT NULL，但<b>空串是合法值，含义是"还没有头像"</b>：注册时没带 key 就由
      * {@code DefaultAvatar} 按用户名生成一张，取不到第三方则留空（读取侧展成 null，端上退回首字占位）。
-     * 客户端传值时的校验见 {@code AvatarKeys}；回填完成前的历史行里仍可能是整条外链。
+     * 客户端传值时的校验见 {@code ObjectKeys}。
      */
     private String avatar;
 

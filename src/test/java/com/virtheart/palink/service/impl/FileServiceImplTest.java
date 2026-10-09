@@ -1,17 +1,11 @@
 package com.virtheart.palink.service.impl;
 
 import com.virtheart.palink.core.exception.BizException;
-import com.virtheart.palink.core.file.ImageCompressor;
-import com.virtheart.palink.core.file.ObjectUrl;
+import com.virtheart.palink.core.file.StubObjectStore;
 import com.virtheart.palink.entity.vo.FileVO;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
 import org.springframework.mock.web.MockMultipartFile;
-import org.springframework.test.util.ReflectionTestUtils;
-import software.amazon.awssdk.core.sync.RequestBody;
-import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 import javax.imageio.ImageIO;
 import java.awt.Color;
@@ -19,24 +13,25 @@ import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 
+/**
+ * 上传链路的写入契约：对象键的形状、contentType 的出处、字节是否原样。
+ *
+ * <p>这里用 {@link StubObjectStore} 而不是真实现：这个类要钉的是 <b>FileService 交给存储的那一手</b>，
+ * 而"七牛收不收、签名长什么样"属于存储实现，由探针与真机验，不该在单测里再去打网络。
+ */
 class FileServiceImplTest {
 
-    private S3Client s3Client;
+    private StubObjectStore store;
     private FileServiceImpl service;
 
     @BeforeEach
     void setUp() {
-        s3Client = mock(S3Client.class);
-        service = new FileServiceImpl(s3Client, new ObjectUrl("https://oss.example.com", "cue"));
-        // bucket 是 @Value 字段注入，单测里没有 Spring 来填它；不填会拿 null 去建 PutObjectRequest。
-        ReflectionTestUtils.setField(service, "bucket", "cue");
+        store = new StubObjectStore();
+        service = new FileServiceImpl(store);
     }
 
     private static byte[] png(int width, int height) throws IOException {
@@ -51,77 +46,54 @@ class FileServiceImplTest {
     }
 
     /**
-     * 一次 PUT 的实参快照：请求头 + 真正交给 S3 客户端的字节。
-     */
-    private record CapturedPut(PutObjectRequest request, byte[] body) {
-    }
-
-    /**
-     * 抓 {@code s3Client.putObject} 那次调用的真实入参。
+     * 原图进桶，不再压：字节必须与上传来的逐字相同。
      *
-     * <p>body 的字节必须读出来逐字比：{@code PutObjectRequest.contentLength()} 和 {@code FileVO.size()}
-     * 是同一次重赋值后的同一个数组算出来的，光比这两个数是自证——PUT 递压缩前的字节、只把长度报成压缩后的，
-     * 照样能过。AWS SDK v2 的 {@link RequestBody} 把内容藏在 {@code contentStreamProvider()} 后面，
-     * 每次 {@code newStream()} 给一条新流，读完即关。
-     *
-     * @return 请求头与 body 字节
-     * @throws IOException 读 body 流失败
+     * <p>这条断言是"压缩退役"的守门人——哪天有人在写入路上又接回一个重编码器，这里就会红。
+     * 尺寸档改由读取侧的 {@code Rendition} 出，所以 {@code FileVO} 也不再带宽高。
      */
-    private CapturedPut capturedPut() throws IOException {
-        ArgumentCaptor<PutObjectRequest> request = ArgumentCaptor.forClass(PutObjectRequest.class);
-        ArgumentCaptor<RequestBody> body = ArgumentCaptor.forClass(RequestBody.class);
-        verify(s3Client).putObject(request.capture(), body.capture());
-        byte[] bytes;
-        try (InputStream stream = body.getValue().contentStreamProvider().newStream()) {
-            bytes = stream.readAllBytes();
-        }
-        return new CapturedPut(request.getValue(), bytes);
-    }
-
     @Test
-    void 宽图先压到1024再落桶() throws IOException {
+    void 宽图原样落桶不重编码() throws IOException {
         byte[] source = png(2000, 1000);
         var file = new MockMultipartFile("file", "a.png", "image/png", source);
 
         FileVO vo = service.upload(19L, file);
 
-        assertThat(vo.width()).isEqualTo(1024);
-        assertThat(vo.height()).isEqualTo(512);
-        assertThat(vo.size()).isGreaterThan(0);
-        assertThat(vo.size()).isLessThan(source.length);
-        assertThat(vo.key()).endsWith(".png");
-        assertThat(vo.url()).isEqualTo("https://oss.example.com/cue/" + vo.key());
+        assertThat(vo.key()).startsWith("users/19/").endsWith(".png");
+        assertThat(vo.size()).isEqualTo(source.length);
+        assertThat(vo.contentType()).isEqualTo("image/png");
+        // 响应里没有 url：桶私有，链接会过期，上传只交回 key——这条断言本身就是"URL 不许进库"的守门人
+        assertThat(vo.toString()).doesNotContain("http");
 
-        CapturedPut put = capturedPut();
-        assertThat(put.request().bucket()).isEqualTo("cue");
-        assertThat(put.request().key()).startsWith("users/19/").isEqualTo(vo.key());
-        assertThat(put.request().contentType()).isEqualTo("image/png");
-        assertThat(put.request().contentLength()).isEqualTo(vo.size());
-        // 长度先比，失败时是一行数字；逐字比才是真正的锁。
-        assertThat(put.body()).hasSize((int) vo.size()).isNotEqualTo(source);
-        // 基准是在测试里另跑一次真压缩器拿到的，不是从 mock 绕回来的：这条钉住「桶里躺着的是压缩后的字节」。
-        assertThat(put.body()).isEqualTo(ImageCompressor.compress(source, "png").data());
+        var written = store.lastWrite();
+        assertThat(written.key()).isEqualTo(vo.key());
+        assertThat(written.bytes()).isEqualTo(source);
+    }
+
+    /**
+     * contentType 由服务端按扩展名定，<b>不照收客户端声明的那个</b>：这里故意把 png 声明成 text/html，
+     * 落桶的仍必须是 image/png——否则等于在自己的域名上开存储型 XSS。
+     */
+    @Test
+    void 客户端声明的type一律不信() throws IOException {
+        byte[] source = png(8, 8);
+        var file = new MockMultipartFile("file", "a.png", "text/html", source);
+
+        FileVO vo = service.upload(19L, file);
+
+        assertThat(vo.contentType()).isEqualTo("image/png");
+        assertThat(store.lastWrite().contentType()).isEqualTo("image/png");
     }
 
     @Test
-    void gif原样存不重编码() throws IOException {
+    void gif原样存() {
         byte[] source = {0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0};
         var file = new MockMultipartFile("file", "a.gif", "image/gif", source);
 
         FileVO vo = service.upload(19L, file);
 
-        assertThat(vo.width()).isZero();
-        assertThat(vo.height()).isZero();
-        assertThat(vo.size()).isEqualTo(source.length);
         assertThat(vo.key()).endsWith(".gif");
-
-        CapturedPut put = capturedPut();
-        // spec §1.1「gif / webp → 原样存，一个字节都不碰」：递进客户端的字节要和上传来的逐字相同。
-        assertThat(put.body()).isEqualTo(source);
-        assertThat(put.request().bucket()).isEqualTo("cue");
-        assertThat(put.request().key()).startsWith("users/19/").isEqualTo(vo.key());
-        assertThat(put.request().contentType()).isEqualTo("image/gif");
-        assertThat(put.request().contentLength()).isEqualTo(source.length);
+        assertThat(vo.size()).isEqualTo(source.length);
+        assertThat(store.lastWrite().bytes()).isEqualTo(source);
     }
 
     @Test
@@ -131,32 +103,28 @@ class FileServiceImplTest {
         assertThatThrownBy(() -> service.upload(19L, file))
             .isInstanceOf(BizException.class)
             .hasMessageContaining("不支持的文件类型");
+        assertThat(store.writes()).isEmpty();
     }
 
-    /**
-     * 服务端自己产出的字节（默认头像）走同一条命名空间与同一次 PUT，但<b>不进压缩器</b>：
-     * Cravatar 给的是 200×200 的成品，重编码只会把 800 字节变成几千字节，还顺带把
-     * retro 的调色板抖花。逐字比 body 就是这条的落点。
-     */
+    /** 服务端自产的字节（注册默认头像）走同一条命名空间与同一次写入，也照样过白名单。 */
     @Test
-    void 生成字节原样落桶不压缩() throws IOException {
+    void 生成字节原样落桶() throws IOException {
         byte[] bytes = png(200, 200);
 
         String key = service.storeGenerated(19L, bytes, "png");
 
         assertThat(key).startsWith("users/19/").endsWith(".png");
-        CapturedPut put = capturedPut();
-        assertThat(put.request().bucket()).isEqualTo("cue");
-        assertThat(put.request().key()).isEqualTo(key);
-        assertThat(put.request().contentType()).isEqualTo("image/png");
-        assertThat(put.body()).isEqualTo(bytes);
+        var written = store.lastWrite();
+        assertThat(written.key()).isEqualTo(key);
+        assertThat(written.contentType()).isEqualTo("image/png");
+        assertThat(written.bytes()).isEqualTo(bytes);
     }
 
-    /** 内部入口也不绕白名单：contentType 只从这张表里取，绕过去就等于在公有读桶上放行 svg。 */
     @Test
     void 生成落桶同样只认白名单扩展名() {
         assertThatThrownBy(() -> service.storeGenerated(19L, new byte[]{1}, "svg"))
             .isInstanceOf(BizException.class)
             .hasMessageContaining("不支持的文件类型");
+        assertThat(store.writes()).isEmpty();
     }
 }

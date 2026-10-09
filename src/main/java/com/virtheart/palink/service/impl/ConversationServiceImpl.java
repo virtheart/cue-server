@@ -1,6 +1,7 @@
 package com.virtheart.palink.service.impl;
 
 import cn.hutool.core.util.StrUtil;
+import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -17,6 +18,10 @@ import com.mongodb.client.model.UpdateOptions;
 import com.virtheart.palink.core.agent.TaskQueue;
 import com.virtheart.palink.core.exception.BizException;
 import com.virtheart.palink.core.file.AvatarView;
+import com.virtheart.palink.core.file.ObjectKeys;
+import com.virtheart.palink.core.file.ObjectStore;
+import com.virtheart.palink.core.file.Rendition;
+import com.virtheart.palink.core.file.StorageProperties;
 import com.virtheart.palink.core.model.MessageWriter;
 import com.virtheart.palink.entity.Agent;
 import com.virtheart.palink.entity.vo.ConversationVO;
@@ -85,6 +90,11 @@ public class ConversationServiceImpl implements ConversationService {
 
     /** 会话列表里的头像是给端上直接画的，库里那一列存的是 key，出口在这一处展开。 */
     private final AvatarView avatarView;
+
+    /** 消息里的图片与文件：content 只存 key，可用链接在出口现签。 */
+    private final ObjectStore objectStore;
+
+    private final StorageProperties storageProperties;
 
     @PostConstruct
     void ensureIndexes() {
@@ -175,7 +185,7 @@ public class ConversationServiceImpl implements ConversationService {
             rows = collection.find(filter).sort(descending("seq")).limit(limit).into(new ArrayList<>());
             Collections.reverse(rows);
         }
-        return rows.stream().map(ConversationServiceImpl::toMessageVO).toList();
+        return rows.stream().map(this::toMessageVO).toList();
     }
 
     @Override
@@ -185,6 +195,11 @@ public class ConversationServiceImpl implements ConversationService {
         // 非文本类型的载荷必须是 JSON 对象：现在就拦住，比让客户端在渲染分支里遇到半截数据好查
         if (!"TEXT".equals(messageType) && !JSONUtil.isTypeJSONObject(content)) {
             throw new BizException(HttpStatus.BAD_REQUEST.value(), messageType + " 类型的 content 要是 JSON 对象");
+        }
+        // 图片与文件只认 key，而且必须落在本人命名空间：桶私有，把能打开的链接写进消息体
+        // 就等于在 Mongo 里冻了一条会过期的地址——历史消息会整片打不开，且无法重签（key 没存）。
+        if ("IMAGE".equals(messageType) || "FILE".equals(messageType)) {
+            ObjectKeys.requireOwned(JSONUtil.parseObj(content).getStr("key"), userId);
         }
         Document doc = messageWriter.append(conversationId, "USER", userId, messageType, content, "FINAL");
         long seq = doc.getLong("seq");
@@ -293,11 +308,12 @@ public class ConversationServiceImpl implements ConversationService {
         if (agent != null) {
             vo.setAgentName(agent.getName());
             vo.setAgentAvatar(avatarView.url(agent.getAvatar()));
+            vo.setAgentAvatarKey(avatarView.key(agent.getAvatar()));
         }
         return vo;
     }
 
-    private static MessageVO toMessageVO(Document doc) {
+    private MessageVO toMessageVO(Document doc) {
         MessageVO vo = new MessageVO();
         vo.setId(doc.getObjectId("_id").toHexString());
         vo.setConversationId(doc.getObjectId("conversationId").toHexString());
@@ -305,11 +321,40 @@ public class ConversationServiceImpl implements ConversationService {
         vo.setSenderType(doc.getString("senderType"));
         vo.setSenderId(doc.getLong("senderId"));
         vo.setType(doc.getString("type"));
-        vo.setContent(doc.getString("content"));
+        vo.setContent(withAccessUrl(vo.getType(), doc.getString("content")));
         vo.setStatus(doc.getString("status"));
         vo.setCreateTime(timeOf(doc, "createTime"));
         vo.setUpdateTime(timeOf(doc, "updateTime"));
         return vo;
+    }
+
+    /**
+     * 图片与文件在出口补一条现签的 {@code url}：库里那条 content 只有 key。
+     *
+     * <p>这条链接只在这次响应里活着，端上要用它当缓存键的话得用 key 而不是它——每次签出来的字符串都不同。
+     * 其余类型与缺 key 的半截数据原样交回，不替客户端猜内容。
+     *
+     * @param type    消息类型
+     * @param content 落库的 content 原值
+     * @return 带可用链接的 content 字符串
+     */
+    private String withAccessUrl(String type, String content) {
+        boolean image = "IMAGE".equals(type);
+        if (!image && !"FILE".equals(type)) {
+            return content;
+        }
+        if (!JSONUtil.isTypeJSONObject(content)) {
+            return content;
+        }
+        JSONObject obj = JSONUtil.parseObj(content);
+        String key = obj.getStr("key");
+        if (key == null || key.isBlank()) {
+            return content;
+        }
+        // 图片出 preview 档，文档原样给：pdf/docx 上挂图片处理算子会被七牛判成处理失败
+        Rendition rendition = image ? Rendition.PREVIEW : Rendition.ORIGINAL;
+        obj.set("url", objectStore.accessUrl(key, storageProperties.getContentTtl(), rendition));
+        return obj.toString();
     }
 
     /**

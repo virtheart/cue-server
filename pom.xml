@@ -18,7 +18,7 @@
         <java.version>21</java.version>
         <agentscope.version>2.0.3</agentscope.version>
         <hutool.version>5.8.47</hutool.version>
-        <awssdk.version>2.44.14</awssdk.version>
+        <qiniu.version>7.19.0</qiniu.version>
     </properties>
 
     <repositories>
@@ -97,9 +97,9 @@
             <artifactId>commons-pool2</artifactId>
         </dependency>
         <dependency>
-            <groupId>software.amazon.awssdk</groupId>
-            <artifactId>s3</artifactId>
-            <version>2.55.1</version>
+            <groupId>com.qiniu</groupId>
+            <artifactId>qiniu-java-sdk</artifactId>
+            <version>${qiniu.version}</version>
         </dependency>
         <dependency>
             <groupId>io.agentscope</groupId>
@@ -142,21 +142,6 @@
             <groupId>cn.hutool</groupId>
             <artifactId>hutool-crypto</artifactId>
             <version>${hutool.version}</version>
-        </dependency>
-        <!--
-          图片只做一件事：等比缩放 + 按原格式编码。用 Thumbnailator 是为了 Resizers.PROGRESSIVE
-          （逐级折半的渐进降采样），大比例缩小时比 Graphics2D 单遍双线性保细节。
-          但它不是这条链路的默认值，别照着"默认就是 PROGRESSIVE"省掉显式那句：
-          DefaultResizerFactory 里只有无参 getResizer() 返回 PROGRESSIVE，缩放任务真正调的是
-          getResizer(原尺寸, 目标尺寸)，那个重载要两个维度都小于源尺寸的一半才给 PROGRESSIVE，
-          常规的 2048x1024 → 1024x512 正好卡在"一半"上，拿到的是 BILINEAR。
-          所以兑现上面这条理由的是 ImageCompressor 里显式的 .resizer(Resizers.PROGRESSIVE)。
-          纯 Java，无 native。
-        -->
-        <dependency>
-            <groupId>net.coobird</groupId>
-            <artifactId>thumbnailator</artifactId>
-            <version>0.4.20</version>
         </dependency>
         <dependency>
             <groupId>com.baomidou</groupId>
@@ -213,6 +198,16 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <!-- 结构迁移交给 Flyway：启动时按版本表执行 classpath:db/migration，空库自动建表、已有库跳过已应用的版本。 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-flyway</artifactId>
+        </dependency>
+        <!-- Flyway 10 起把数据库方言拆成独立模块，只引 core 连 MySQL 会报 Unsupported Database。 -->
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-mysql</artifactId>
         </dependency>
     </dependencies>
 

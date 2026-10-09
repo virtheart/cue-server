@@ -9,7 +9,9 @@ import com.virtheart.palink.core.web.Result;
 import com.virtheart.palink.entity.dto.AgentCreateDTO;
 import com.virtheart.palink.entity.dto.AgentUpdateDTO;
 import com.virtheart.palink.entity.vo.AgentVO;
+import com.virtheart.palink.entity.vo.BuiltinAvatarVO;
 import com.virtheart.palink.service.AgentService;
+import com.virtheart.palink.service.BuiltinAvatarService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -46,6 +48,8 @@ public class AgentController {
 
     private final AgentService agentService;
 
+    private final BuiltinAvatarService builtinAvatarService;
+
     private final AvatarView avatarView;
 
     /**
@@ -64,6 +68,24 @@ public class AgentController {
                                        @Parameter(description = "状态：CREATED/RUNNING/SUSPENDED/BANNED") @RequestParam(required = false) String status) {
         PageLimit.check(size);
         return Result.ok(agentService.page(StpUtil.getLoginIdAsLong(), name, status, current, size));
+    }
+
+    /**
+     * 分页查询系统内置的默认头像，按 sort 升序，只回启用的那些。
+     *
+     * <p>这是平台资源、不是用户数据，所以不带 userId 条件；但 {@code url} 是现签的、会过期，
+     * 端上要按 {@code key} 缓存、按 {@code key} 引用。
+     *
+     * @param current 页码，从 1 开始
+     * @param size    每页条数，上限沿用 {@link PageLimit}
+     */
+    @GetMapping("/builtin-avatar/page")
+    @Operation(summary = "分页查询内置默认头像", description = "平台自带的那批 Agent 头像；url 会过期，别存")
+    public Result<IPage<BuiltinAvatarVO>> builtinAvatarPage(
+            @Parameter(description = "页码，从 1 开始") @RequestParam(defaultValue = "1") long current,
+            @Parameter(description = "每页条数，最大 100") @RequestParam(defaultValue = "20") long size) {
+        PageLimit.check(size);
+        return Result.ok(builtinAvatarService.page(current, size));
     }
 
     /**
