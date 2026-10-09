@@ -5,6 +5,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoCollection;
+import com.virtheart.palink.core.agent.AgentPermissions;
 import com.virtheart.palink.core.agent.SandboxToolFactory;
 import com.virtheart.palink.core.agent.TaskPoller;
 import com.virtheart.palink.core.agent.TaskQueue;
@@ -34,6 +35,7 @@ import org.bson.conversions.Bson;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import reactor.core.publisher.Flux;
@@ -341,6 +343,9 @@ class AgentReplyServiceTest {
      *   <li>普通回合先清该键的状态，所以第二回合模型看到的还是"Mongo 那一份历史"：
      *       同一对 USER/ASSISTANT 不出现两遍。没清就是 Finding 1 的回归——上一轮的上下文被读回来
      *       再叠上传进来的历史，条数随任务数单调增长。</li>
+     *   <li>每一回合写进库的那份状态都带着 {@code AgentPermissions.forTask()} 这张表（(a2)）：
+     *       它同时钉住 builder 上 {@code .permissionContext(...)} 那一行还在，以及"上下文从第一
+     *       回合起就随状态落库"——Task 9 的恢复回合沿用的是库里那一份。</li>
      * </ol>
      */
     @Test
@@ -366,13 +371,26 @@ class AgentReplyServiceTest {
         // sessionId 就是会话 id。写走的是 CAS 那一支（ReActAgent.java:557 saveIfVersion）而不是
         // :544 的裸 save——内存与 MySQL 两个实现的 supportsVersioning() 都是 true（:352），
         // 生产真跑的就是这条路；读是 activateSlotForContext 每次 call 都回读那一份（:433）。
+        // 写进去的那份用 captor 抓出来（下面 (a2)），不是 any() 放过。
+        ArgumentCaptor<State> saved = ArgumentCaptor.forClass(State.class);
         verify(store, times(2)).saveIfVersion(eq("1"), eq(CONVERSATION), eq("agent_state"),
-            any(State.class), anyLong());
+            saved.capture(), anyLong());
         verify(store, times(2)).getVersioned(eq("1"), eq(CONVERSATION), eq("agent_state"),
             eq(AgentState.class));
         // 普通回合清的就是这一个键——清错键等于什么都没清
         verify(store, times(2)).delete("1", CONVERSATION);
         verify(messageWriter, times(2)).append(CONVERSATION, "AGENT", 3L, "TEXT", "算出来了：42", "FINAL");
+
+        // (a2) 落库那份状态带的就是这张权限表：builder 上 `.permissionContext(...)` 那一行
+        // 删掉或传 null，AgentState 会退回 `PermissionContextState.builder().build()` 这份平凡默认
+        // （AgentState.java:89-92），框架接着走轻量路径、整张表不再被读（ReActAgent.java:3156）——
+        // 除了这里没有任何用例能看见差别（沙盒工具靠 ALLOW 直接执行，行为一模一样）。
+        // 同时也是 `AgentReplyService` 那段注释里"首次就写全、恢复回合沿用库里那份"的唯一证据：
+        // Task 9 的恢复读的就是这一格，今天不钉，等它出错已经隔了六个任务。
+        // 按值比就够：PermissionContextState.equals 比 mode + 三张表，而 build 出来的表是冻结副本。
+        assertThat(saved.getAllValues()).allSatisfy(state ->
+            assertThat(((AgentState) state).getPermissionContext())
+                .isEqualTo(AgentPermissions.forTask()));
 
         // (b) 第二回合的输入里没有重复的 USER/ASSISTANT 对：历史只有一份，就是传进来的那 20 条
         List<Msg> turnTwo = secondTurn.rounds.get(0);
