@@ -148,8 +148,9 @@ public class AgentReplyService implements AgentRunner {
         // 所以这里传进去的 messages 就是全部上下文，不存在"会话里还存着上一次任务的另一份历史"
         try (ReActAgent reactAgent = ReActAgent.builder()
             .name("palink-agent-" + agent.getId())
-            // 系统提示词只从 builder 给：再塞一条 MsgRole.SYSTEM 进 messages 会在上下文里出现两份人设
-            .sysPrompt(StrUtil.blankToDefault(agent.getSystemPrompt(), "你是 PA联界 的智能体。"))
+            // 系统提示词只从 builder 给：再塞一条 MsgRole.SYSTEM 进上下文会出现两份人设。
+            // 自我设定那一段由 PersonaPrompt 拼在同一份里——它是契约文本，不该由这里另起一段逻辑凑。
+            .sysPrompt(PersonaPrompt.systemPromptOf(agent))
             .model(router)
             .toolkit(toolkit)
             .maxIters(MAX_TOOL_ITERS)

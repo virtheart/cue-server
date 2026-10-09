@@ -27,6 +27,19 @@ public class AgentVO {
     private String avatarKey;
 
     private String systemPrompt;
+
+    /** 性别：MALE / FEMALE / UNKNOWN。 */
+    private String gender;
+
+    /** 年纪（岁），null=未设定。 */
+    private Integer age;
+
+    /** 人格描述。 */
+    private String persona;
+
+    /** 喜好，逗号分隔原样给（端上按逗号切成行展示）。 */
+    private String likes;
+
     private String toolsAllow;
     private String toolsDeny;
     private String status;
@@ -45,6 +58,10 @@ public class AgentVO {
         vo.setAvatar(view.url(agent.getAvatar()));
         vo.setAvatarKey(view.key(agent.getAvatar()));
         vo.setSystemPrompt(agent.getSystemPrompt());
+        vo.setGender(agent.getGender());
+        vo.setAge(agent.getAge());
+        vo.setPersona(agent.getPersona());
+        vo.setLikes(agent.getLikes());
         vo.setToolsAllow(agent.getToolsAllow());
         vo.setToolsDeny(agent.getToolsDeny());
         vo.setStatus(agent.getStatus());

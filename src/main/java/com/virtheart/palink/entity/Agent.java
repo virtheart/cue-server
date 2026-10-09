@@ -41,6 +41,23 @@ public class Agent {
     /** 系统提示词，决定这个智能体的角色设定。 */
     private String systemPrompt;
 
+    /**
+     * 性别：MALE / FEMALE / UNKNOWN。
+     *
+     * <p>列 NOT NULL 带默认值，所以"没填"和"未知"只有 UNKNOWN 一种写法——留 NULL 就是让每个读的人
+     * 各自决定怎么解释空（spec §1.1 决定 1）。
+     */
+    private String gender;
+
+    /** 年纪（岁）。NULL=未设定；0 是有意义的岁数，不拿它当哨兵。 */
+    private Integer age;
+
+    /** 人格描述，进系统提示词的那一段（{@code PersonaPrompt}）。 */
+    private String persona;
+
+    /** 喜好，逗号分隔；空串=没有，与 {@code avatar} 同（{@code toolsAllow} 本身可空，不是一形）。 */
+    private String likes;
+
     /** 工具白名单，逗号分隔；为空表示不限制。 */
     private String toolsAllow;
 

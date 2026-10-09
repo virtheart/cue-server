@@ -116,10 +116,14 @@ class AvatarViewTest {
     void AgentVO序列化出来的键里没有userId() {
         Map<String, Object> json = mapper.readValue(mapper.writeValueAsString(AgentVO.of(guide(), view)), Map.class);
 
-        assertThat(json).containsOnlyKeys("id", "name", "avatar", "avatarKey", "systemPrompt", "toolsAllow",
-            "toolsDeny", "status", "createTime", "updateTime");
+        assertThat(json).containsOnlyKeys("id", "name", "avatar", "avatarKey", "systemPrompt", "gender", "age",
+            "persona", "likes", "toolsAllow", "toolsDeny", "status", "createTime", "updateTime");
         assertThat(json).containsEntry("avatar", "https://oss.example.com/cue/users/19/agent.png?imageView2/2/w/216/format/webp&e=604800");
         assertThat(json).containsEntry("avatarKey", "users/19/agent.png");
+        // 自我设定四字段是 of() 里那四行拷进去的：漏一行端上读到的就是 undefined，而键仍在、看不出问题
+        assertThat(json).containsEntry("gender", "FEMALE").containsEntry("age", 28)
+            .containsEntry("likes", "手冲咖啡,深夜写代码")
+            .containsEntry("persona", "话少，但交代的事会做完");
     }
 
     private static StorageProperties properties(Duration avatarTtl) {
@@ -151,6 +155,10 @@ class AvatarViewTest {
         agent.setName("导航助手");
         agent.setAvatar("users/19/agent.png");
         agent.setSystemPrompt("带路");
+        agent.setGender("FEMALE");
+        agent.setAge(28);
+        agent.setPersona("话少，但交代的事会做完");
+        agent.setLikes("手冲咖啡,深夜写代码");
         agent.setToolsAllow("maps");
         agent.setToolsDeny("shell");
         agent.setStatus("CREATED");
