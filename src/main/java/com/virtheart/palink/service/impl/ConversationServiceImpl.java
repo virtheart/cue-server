@@ -15,6 +15,7 @@ import com.mongodb.client.model.FindOneAndUpdateOptions;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.ReturnDocument;
 import com.mongodb.client.model.UpdateOptions;
+import com.virtheart.palink.core.agent.ConfirmService;
 import com.virtheart.palink.core.agent.TaskQueue;
 import com.virtheart.palink.core.exception.BizException;
 import com.virtheart.palink.core.file.AvatarView;
@@ -87,6 +88,9 @@ public class ConversationServiceImpl implements ConversationService {
 
     /** 用户消息落库后往里放一条任务，由 TaskPoller 领取执行；这个请求不等模型。 */
     private final TaskQueue taskQueue;
+
+    /** 新消息进队列之前，这条会话里没人表过态的授权要先作废（不变式写在 {@code ConfirmService#expireStale}）。 */
+    private final ConfirmService confirmService;
 
     /** 会话列表里的头像是给端上直接画的，库里那一列存的是 key，出口在这一处展开。 */
     private final AvatarView avatarView;
@@ -203,6 +207,10 @@ public class ConversationServiceImpl implements ConversationService {
         }
         Document doc = messageWriter.append(conversationId, "USER", userId, messageType, content, "FINAL");
         long seq = doc.getLong("seq");
+        // 先作废这条会话里没人表过态的授权，再入队（不变式与理由写在 ConfirmService#expireStale）。
+        // 顺序反了就是"用户发了条新消息，结果这一条和上一条都跑不了"：普通回合会清状态槽，
+        // 那条未决的 ASKING 于是静默失效，而账上的 PENDING 永远不会有人应答。
+        confirmService.expireStale(conversationId, userId);
         try {
             // 不再直接 submit 线程池：入队由 cue_task 管串行与重启不丢（spec §4）
             taskQueue.enqueue(conversation.getLong("agentId"), userId, conversationId, seq);

@@ -47,7 +47,10 @@ import static org.assertj.core.api.Assertions.assertThat;
     // 回收器（Task 14）是同一个口径的第二条 @Scheduled：它连的就是 .env 那个库，
     // 一轮扫描会去删真实用户正在跑的 Pod，所以同样推迟
     "palink.sandbox.poll-interval-ms=3600000",
-    "palink.sandbox.reaper-interval-ms=3600000"
+    "palink.sandbox.reaper-interval-ms=3600000",
+    // Task 10 的未决授权回收器（第三条 @Scheduled）：一轮 sweep 会把 .env 库里过期仍 PENDING 的授权
+    // 翻成 EXPIRED 并去改那张卡，这里同样推迟
+    "palink.confirm.reaper-interval-ms=3600000"
 })
 @EnabledIfSystemProperty(named = "palink.backfill.avatar", matches = "true")
 class AvatarBackfillTest {

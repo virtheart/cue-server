@@ -144,8 +144,9 @@ public class ConfirmService {
         // 先问"这张卡是不是已经开过"，再决定插不插：递给它的两个参数是 block 的 id <b>和本轮任务的归属人</b>。
         // 第二个参数不是保险丝而是必需的一半：tool_call_id 由模型供应商发号，同一个 id 落在两个用户名下
         // 是可能的事，只按 id 问会让本轮借到别人那一行（不新开、不发卡，用户后来点自己的卡又是 404）。
-        // 归属 + tool_call_id 才是那一列上 uk_tool_call 的形状，所以这一问最多回一条（复用查找的键为什么
-        // 写成具名方法而不是 wrapper，见 PendingConfirmMapper#selectByToolCallId 的注释）。
+        // 这一问最多回一行：uk_tool_call 是**单列全局**唯一键（V3:30，只有 tool_call_id 那一列），
+        // 按它查就最多一行，再带上归属只会更窄。别把这条读法的两个坐标当成索引的形状。
+        // （复用查找的键为什么写成具名方法而不是 wrapper，见 PendingConfirmMapper#selectByToolCallId 的注释）
         PendingConfirm existing = pendingMapper.selectByToolCallId(block.getId(), task.getUserId());
         if (existing != null) {
             // INFO 而不是 WARN：这是兜住路径的正常收场（仍等用户表态），不是运维要处理的事
@@ -237,8 +238,18 @@ public class ConfirmService {
      *       整个系统的消息都在 Mongo 上，它挂了本来就没有能成的写。</li>
      * </ul>
      * 剩下的唯一方向是"改卡成功而提交失败"（连接在 commit 那一刻断）：卡片显示已表态、账本仍是 PENDING、
-     * 恢复任务不存在。它不会永久卡住——用户再点一次，认领照样成功，这一回把入队与改卡补齐。
+     * 恢复任务不存在。它<b>不会</b>永久卡住，但兜它的不是"用户再点一次"——那种残留里 Mongo 写与
+     * {@code message.updated} 都已经发出去了，端上那张卡已经变成"已同意"，不会再有第二次点。
+     * 真正兜它的是 {@code ConfirmReaper}：到 {@code expires_at} 时把这条仍 PENDING 的账本与那张卡
+     * 一起置 {@code EXPIRED}（{@link #expireStale}），最坏多挂 30 分钟。
      * 反过来说，派发补充 §2 那个"账本终态而恢复永不发生"的残留方向被这一层消掉了。
+     *
+     * <p><b>这个事务的成本要说清</b>：套在里面的除了那条 {@code pending_confirm} 的 UPDATE，
+     * 还有一次 Mongo 往返<b>与一次同步的 WebSocket 写</b>（{@code WebSocketEventHub:86-92} 是
+     * {@code synchronized (session) sendMessage}）。也就是说那一行的 X 锁会一直持有到对端的 TCP 背压过去——
+     * 一个卡住的客户端能把锁按住一次写的时间。复核已确认这里没有环（{@link #openCard} 与
+     * {@code MessageWriter#append} 都不在事务里，不会反过来等这把锁），所以这换回来的是<b>延迟</b>
+     * 而不是死锁；把它读成"事务里别放 IO"的违反要连着这条一起读。
      *
      * <p>时序里每一处先后都在防一件具体的事：
      * <ul>
@@ -303,6 +314,86 @@ public class ConfirmService {
         // 读到 Int32 就 CCE，而那已经是认领之后，正是本方法要消灭的那类残留。
         taskQueue.enqueueConfirm(row, ((Number) card.get("seq")).longValue());
         messageWriter.updateAndPublish(row.getConversationId(), row.getMessageId(), withStatus(card, to));
+    }
+
+    /**
+     * 作废这条会话里所有还挂着的授权：翻账本 + 置灰卡片，两件事，到此为止。
+     *
+     * <p><b>不变式：任何普通回合的入队点都必须先调它</b>——{@code triggerType} 为
+     * {@link TaskTrigger#USER} 的那一类，今天只有 {@code ConversationServiceImpl#appendUserMessage}
+     * 一处（{@link TaskQueue#enqueue} 在全仓只有那一个调用点）。{@code TaskTrigger.TIMER} 与
+     * {@code TaskTrigger.WEBHOOK} 已经声明但还没有入队点，等它们出现时同一条要求照用：
+     * 先作废、再入队，顺序反了就是"用户发了条新消息，结果这一条和上一条都跑不了"。
+     * 为什么必须在前：Task 3 之后普通回合开始前会按 (userId, sessionId) 清一次状态槽，
+     * 槽一清，那条未决的 ASKING 就<b>静默</b>失效（不再是框架抛异常，所以没人会 notice），
+     * 而账上还留着一条 {@code PENDING} 永远等不到应答 —— 那张卡此后每一笔都被 {@link #decide}
+     * 当"已落定"退回。恢复任务也不用补：状态槽已经清了，跑回去也读不到挂起的调用。
+     *
+     * <p><b>作废不入队</b>（spec §4 与 Task 8/9 的裁定）：只翻账本、只改卡片。往队列里放一条
+     * {@code CONFIRM} 任务造出来的正是 Task 9 实测到的那种"幽灵回复"——恢复回合的上下文里
+     * 已经没有 ASKING，框架把确认信封当成一条空正文的 USER 消息，模型回一句没头没尾的话，
+     * 而被"批准"的那次调用一次都没跑。
+     *
+     * <p>逐行 {@link PendingConfirmMapper#toTerminal} 认领，那是唯一的动作闸门：
+     * 与用户同时表态时谁赢都行，但只有一个动作落地，落 0 行的这一条整条跳过（卡片也不许改，
+     * 那一行已经是 ALLOWED/DENIED，把它改成 EXPIRED 就是说谎）。多实例并发扫同一行同理。
+     *
+     * <p>残留行（{@code message_id} 停在空串，{@link #openCard} 的失败形状）只翻账本，而且这条短路
+     * 排在读卡片<b>之前</b>。要诚实说清它买的是什么：{@link #readCard} 里 {@code ObjectId.isValid}
+     * 那道门同样挡得住空串，所以<b>少了这条短路并不会让 {@link MessageWriter#updateAndPublish} 抛出来</b>
+     * （那条 fail-fast 挡在更后面，见下一段）。这一条买的是<b>日志说得准</b>——
+     * 后面那句 INFO 讲的是"界面会留一张假待确认的卡"，而空串行按 {@code openCard} 的口径就是
+     * "还没落成卡片"，给它记那句等于指着一个不存在的东西说它没置灰。
+     * 唯一的例外要说在这儿：append 成功而回填那次 {@code updateById} 抛时，会话里<b>真有一张卡</b>，
+     * 只是账本说不出它指向哪条消息——这一层没有任何线索可循，那张卡就留在"待确认"上，
+     * 用户点它走的是 {@link #decide} 那句"确认请求不存在"。
+     *
+     * <p>非空白却读不回卡片（消息已不在会话里、或它带不出数字 {@code seq}）同样只翻账本 + 记一行 INFO，
+     * 而且这是这里唯一一处"卡片改不出去"的正常出口：{@code updateAndPublish} 只在卡片被原样读回来之后
+     * 才调用，所以它对空白/非法 id 与"消息不存在"那两条 fail-fast 都走不到，剩下的只有
+     * "读到之后那一刻才不见"那一档——本仓没有任何删除消息或删除会话的代码路径。
+     * 这里不复用 {@code readCard} 的"null = 不能表态"语义去判断<b>能不能作废</b>：那个 null 是为
+     * 排队键服务的（恢复任务要按卡片消息的 seq 排序），作废用不上那个键，一条账本不该因为
+     * 它的卡片形状不对就永远不作废。代价写在那行 INFO 里：界面会留下一张假 {@code PENDING}。
+     *
+     * <p>卡片按现值只改 status、不重算 fields（{@link #decide} 同一口径）：那份旧值快照就是用户
+     * 本来要点头的东西。
+     *
+     * <p>不加事务：这一条走的是"每一行各自 CAS"，逐行独立、失败可续（{@code ConfirmReaper} 下一轮
+     * 只会重新看见仍未决的那些）。入队前那条路径上不做 try/catch：真出现上面说的那一档，
+     * 异常照旧传出去（这条消息已经落 Mongo，但账没清之前它本来也不该入队）。
+     *
+     * @param conversationId 会话 id
+     * @param userId         归属人；条件带着它，别替别人的会话清账
+     * @return 真被作废的条数（翻动过账本的那些；卡片没能置灰的也算，账本说了算）
+     */
+    public int expireStale(String conversationId, Long userId) {
+        List<PendingConfirm> stale = pendingMapper.selectList(Wrappers.<PendingConfirm>lambdaQuery()
+            .eq(PendingConfirm::getConversationId, conversationId)
+            .eq(PendingConfirm::getUserId, userId)
+            .eq(PendingConfirm::getStatus, ConfirmStates.PENDING));
+        int expired = 0;
+        for (PendingConfirm row : stale) {
+            // 与用户同时表态时谁赢都行，但只能有一个动作落地：toTerminal 返回 0 就整条跳过
+            if (pendingMapper.toTerminal(row.getId(), ConfirmStates.EXPIRED, LocalDateTime.now()) == 0) {
+                continue;
+            }
+            expired++;
+            // 空串行不进去读卡片，也不记那句"没能置灰"：理由与那一档残留的形状见方法注释
+            if (StrUtil.isBlank(row.getMessageId())) {
+                continue;
+            }
+            Document card = readCard(row);
+            if (card == null) {
+                log.info("授权 {} 已作废但没能置灰那张卡：message_id={} 读不回卡片文档"
+                    + "（消息已不在会话里，或它带不出 seq）——端上会留下一张显示待确认的死卡，"
+                    + "点它会被 decide 按终态退回", row.getId(), row.getMessageId());
+                continue;
+            }
+            messageWriter.updateAndPublish(row.getConversationId(), row.getMessageId(),
+                withStatus(card, ConfirmStates.EXPIRED));
+        }
+        return expired;
     }
 
     /**

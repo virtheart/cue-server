@@ -99,3 +99,5 @@ palink:
     poll-initial-delay-ms: ${SANDBOX_POLL_INITIAL_DELAY_MS:5000}
     poll-interval-ms: ${SANDBOX_POLL_INTERVAL_MS:2000}
     reaper-interval-ms: ${SANDBOX_REAPER_INTERVAL_MS:60000}
+  confirm:
+    reaper-interval-ms: 60000

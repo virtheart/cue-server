@@ -79,7 +79,10 @@ import static org.mockito.Mockito.when;
     // 回收器（Task 14）同理，而且这里更直接：本种的行就是 cue_sandbox 里非终态的那几条，
     // 一轮 sweep 会在断言之间把它们 terminalize 掉（并去删 .env 那个集群里的 Pod）
     "palink.sandbox.poll-interval-ms=3600000",
-    "palink.sandbox.reaper-interval-ms=3600000"
+    "palink.sandbox.reaper-interval-ms=3600000",
+    // Task 10 的未决授权回收器（第三条 @Scheduled）：一轮 sweep 会把库里过期仍 PENDING 的授权翻成
+    // EXPIRED 并去改那张卡，那种写动作用 @AfterEach 撤不回来
+    "palink.confirm.reaper-interval-ms=3600000"
 })
 @EnabledIfSystemProperty(named = "palink.sandbox.live", matches = "true")
 class SandboxConstraintTest {

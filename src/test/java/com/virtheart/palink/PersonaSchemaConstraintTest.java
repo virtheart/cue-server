@@ -85,7 +85,11 @@ import static org.mockito.Mockito.when;
 @SpringBootTest(properties = {
     "palink.sandbox.poll-initial-delay-ms=86400000",
     "palink.sandbox.poll-interval-ms=3600000",
-    "palink.sandbox.reaper-interval-ms=3600000"
+    "palink.sandbox.reaper-interval-ms=3600000",
+    // Task 10 的未决授权回收器（第三条 @Scheduled）：本类种的行 expires_at 在未来，那一问扫不到它们，
+    // 但上下文连的是 .env 那套库——一轮 sweep 会把开发库里过期仍 PENDING 的授权翻成 EXPIRED 并改卡片。
+    // 三条 @Scheduled 一起停是 TaskPollerSchedulingTest 那条对账断言的要求，不是这里的偏好。
+    "palink.confirm.reaper-interval-ms=3600000"
 })
 @EnabledIfSystemProperty(named = "palink.persona.live", matches = "true")
 class PersonaSchemaConstraintTest {

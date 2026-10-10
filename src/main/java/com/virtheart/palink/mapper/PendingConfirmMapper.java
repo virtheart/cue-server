@@ -8,6 +8,7 @@ import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 import java.time.LocalDateTime;
+import java.util.List;
 
 /**
  * 未决授权账本。
@@ -65,4 +66,33 @@ public interface PendingConfirmMapper extends BaseMapper<PendingConfirm> {
     @Select("SELECT * FROM cue_pending_confirm WHERE tool_call_id = #{toolCallId} AND user_id = #{userId} "
         + "AND deleted = 0 LIMIT 1")
     PendingConfirm selectByToolCallId(@Param("toolCallId") String toolCallId, @Param("userId") Long userId);
+
+    /**
+     * 过期仍未决的行，供回收器扫；走 {@code idx_status_expires}（V3:32）。
+     *
+     * <p><b>阈值是传进来的参数，不是 SQL 里的 {@code NOW(3)}</b>（派发补充 §1）。这一列的写入方是 Java：
+     * {@code ConfirmService#openCard} 用 {@code LocalDateTime.now().plusMinutes(TTL)} 落
+     * {@code expires_at}，{@link #toTerminal} 的 {@code update_time} 同样是 Java 侧的时刻 ——
+     * 比较值跟着换成本地时钟就是<b>两个时钟比大小</b>。本仓确实把两边统一过
+     * （{@code TimeZoneInitializer} 把 JVM 默认时区设成 {@code palink.time-zone}，
+     * Hikari 的 {@code connection-init-sql} 又把会话 {@code time_zone} 设成同一个值，
+     * 那两件事由 {@code SandboxConstraintTest#会话时区与Java默认时区一致且NOW与Java墙上时间对齐} 钉着），
+     * 但那份一致是<b>两套配置碰巧指向同一个键</b>的结果：连接池换成不带 init-sql 的那条路、
+     * 或谁把 {@code palink.time-zone} 改成别的值而容器时区没跟着动，
+     * {@code NOW(3)} 就会整体偏移几小时，每一行都"提前过期"或"永不过期"，
+     * 而 mock 掉 mapper 的套件全绿（时钟不在它的观察面上）。写和读同源，这一条就不有这个失效面。
+     *
+     * <p>{@code deleted = 0} 必须自己写：裸 {@code @Select} 绕过 MyBatis-Plus 的逻辑删除注入
+     * （与 {@link #toTerminal}、{@link #selectByToolCallId} 同一道理）。
+     *
+     * <p>真库上"按真实 {@code DATETIME(3)} 存进去再取出来，过期判定仍成立"这一条<b>目前没证</b>，
+     * 归 Task 11 的门控用例（种一行 {@code expires_at = now-1min} 与一行 {@code now+1min}，
+     * 断言只有前者被选中）：那才是把时区整体偏移也能测出来的写法，而它需要真的 MySQL。
+     *
+     * @param now 比较用的此刻，Java 侧时钟
+     * @return 过期且仍未决的行
+     */
+    @Select("SELECT * FROM cue_pending_confirm WHERE status = 'PENDING' AND deleted = 0 "
+        + "AND expires_at < #{now}")
+    List<PendingConfirm> selectExpiredPending(@Param("now") LocalDateTime now);
 }

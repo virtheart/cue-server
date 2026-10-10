@@ -92,12 +92,15 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 等 {@link RealtimePublisher#isOnline} 为真再发，这一跑才是确定性的——顺带把 isOnline 这条面也在真端口上钉了。
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
-    // 本类连的是 .env 那个库：两条 @Scheduled 都必须停摆（Ruling 33）。
+    // 本类连的是 .env 那个库：三条 @Scheduled 都必须停摆（Ruling 33）。
     // 轮询器首轮单独推迟一天——只设间隔的话，上下文起来 5 秒后那一次仍会真的领走真实用户的任务；
     // 回收器更直接：一轮扫描会把真实用户正在跑的 Pod 删掉。
     "palink.sandbox.poll-initial-delay-ms=86400000",
     "palink.sandbox.poll-interval-ms=3600000",
-    "palink.sandbox.reaper-interval-ms=3600000"
+    "palink.sandbox.reaper-interval-ms=3600000",
+    // Task 10 的未决授权回收器（第三条 @Scheduled）：一轮授权清扫会把 .env 库里过期未决的授权翻成
+    // EXPIRED，并给真实账号推一条 message.updated 出去
+    "palink.confirm.reaper-interval-ms=3600000"
 })
 @EnabledIfSystemProperty(named = "palink.realtime.live", matches = "true")
 class RealtimeLiveTest {

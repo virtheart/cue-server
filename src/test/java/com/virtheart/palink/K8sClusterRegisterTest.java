@@ -66,7 +66,10 @@ import static org.assertj.core.api.Assertions.assertThat;
     // 回收器（Task 14）是同一个口径的第二条 @Scheduled，这条更要停：它读 cue_sandbox、按 conn_code
     // 还原集群，然后删 Pod——本类登记的集群里可能正跑着真实用户的沙盒
     "palink.sandbox.poll-interval-ms=3600000",
-    "palink.sandbox.reaper-interval-ms=3600000"
+    "palink.sandbox.reaper-interval-ms=3600000",
+    // Task 10 的未决授权回收器（第三条 @Scheduled）：一轮 sweep 会把 .env 库里过期仍 PENDING 的授权
+    // 翻成 EXPIRED 并去改那张卡（改的是真 Mongo），这里同样推迟
+    "palink.confirm.reaper-interval-ms=3600000"
 })
 @EnabledIfSystemProperty(named = "palink.k8s.register", matches = "true")
 class K8sClusterRegisterTest {

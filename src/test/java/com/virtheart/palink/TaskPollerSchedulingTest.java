@@ -1,5 +1,6 @@
 package com.virtheart.palink;
 
+import com.virtheart.palink.core.agent.ConfirmReaper;
 import com.virtheart.palink.core.agent.TaskPoller;
 import com.virtheart.palink.core.sandbox.SandboxReaper;
 import org.junit.jupiter.api.Test;
@@ -49,6 +50,9 @@ class TaskPollerSchedulingTest {
 
     /** 回收器只有一个旋钮：首轮与两轮之间都读它，所以一条属性同时停住"开始扫"和"接着扫"。 */
     private static final String REAPER_INTERVAL_KEY = "palink.sandbox.reaper-interval-ms";
+
+    /** 未决授权回收器（Task 10）的同一个形状的旋钮：卡的时限本身在 {@code ConfirmPolicy}，不在这里。 */
+    private static final String CONFIRM_REAPER_INTERVAL_KEY = "palink.confirm.reaper-interval-ms";
 
     /** 停轮询的写法：首轮推迟一天，比任何一次测试跑的都久。 */
     private static final String DEFUSE = POLL_INITIAL_DELAY_KEY + "=86400000";
@@ -136,6 +140,27 @@ class TaskPollerSchedulingTest {
             .containsKeys(REAPER_INTERVAL_KEY);
     }
 
+    /**
+     * 未决授权回收器（Task 10）：有间隔、首轮与间隔读同一个键、那个键在 yaml 里，且默认值是一分钟。
+     *
+     * <p>默认值也要钉：这个旋钮管的是"没人表态的卡最坏挂多久"，占位符里的 {@code :60000} 是它在
+     * yaml 那一行被人删掉时唯一还生效的值——那一行删了不会报错，只会静默变成"每分钟扫一次开发库"
+     * 或"退成别的数"，与 {@link #回收器的首轮与间隔读的是yaml里同一个键()} 钉的是同一类事故。
+     */
+    @Test
+    void 未决授权回收器有间隔且默认一分钟() throws NoSuchMethodException {
+        Scheduled scheduled = confirmReaperScheduled();
+
+        assertThat(scheduled.fixedDelayString()).isEqualTo("${" + CONFIRM_REAPER_INTERVAL_KEY + ":60000}");
+        assertThat(scheduled.initialDelayString()).isEqualTo("${" + CONFIRM_REAPER_INTERVAL_KEY + ":60000}");
+        assertThat(placeholderKeys(scheduled.initialDelayString()))
+            .as("授权回收器的 initialDelayString 读的不是间隔那个键").containsExactly(CONFIRM_REAPER_INTERVAL_KEY);
+        assertThat(placeholderKeys(scheduled.fixedDelayString()))
+            .as("授权回收器的 fixedDelayString 读的不是间隔那个键").containsExactly(CONFIRM_REAPER_INTERVAL_KEY);
+        assertThat(propertiesFromYaml()).as("yaml 里没有授权回收器那一行：占位符会静默退回注解里的默认值")
+            .containsKeys(CONFIRM_REAPER_INTERVAL_KEY);
+    }
+
     @Test
     void 每个起上下文的测试类都把自己那份轮询与回收停掉() throws NoSuchMethodException {
         // 用注解里的键名拼出这几条属性，而不是写两遍字面量：门控类停的是"注解读的那个键"，
@@ -160,19 +185,22 @@ class TaskPollerSchedulingTest {
     }
 
     /**
-     * 该停的那几条属性从两个注解自己的占位符推出来。
+     * 该停的那几条属性从三个注解自己的占位符推出来。
      *
-     * <p>轮询器的首轮仍是"推迟一天"（Task 9 原样不动），间隔与回收器推迟一小时——都比任何一次测试跑的都久；
+     * <p>轮询器的首轮仍是"推迟一天"（Task 9 原样不动），间隔与两条回收器推迟一小时——都比任何一次测试跑的都久；
      * 键名从注解上读，所以改键名时这条会跟着红而不是悄悄失效。
      */
     private static List<String> defuseProperties() throws NoSuchMethodException {
         Scheduled poll = pollScheduled();
         Scheduled reaper = reaperScheduled();
+        Scheduled confirmReaper = confirmReaperScheduled();
         List<String> defuse = new ArrayList<>();
         defuse.add(placeholderKeys(poll.initialDelayString()).get(0) + "=86400000");
         defuse.add(placeholderKeys(poll.fixedDelayString()).get(0) + "=3600000");
         placeholderKeys(reaper.initialDelayString()).forEach(key -> defuse.add(key + "=3600000"));
         placeholderKeys(reaper.fixedDelayString()).forEach(key -> defuse.add(key + "=3600000"));
+        placeholderKeys(confirmReaper.initialDelayString()).forEach(key -> defuse.add(key + "=3600000"));
+        placeholderKeys(confirmReaper.fixedDelayString()).forEach(key -> defuse.add(key + "=3600000"));
         return defuse.stream().distinct().toList();
     }
 
@@ -185,6 +213,18 @@ class TaskPollerSchedulingTest {
     private static Scheduled reaperScheduled() throws NoSuchMethodException {
         Scheduled scheduled = SandboxReaper.class.getMethod("sweep").getAnnotation(Scheduled.class);
         assertThat(scheduled).as("sweep() 上的 @Scheduled 被删了：兜底回收根本不会跑，1:1 额度会被卡死").isNotNull();
+        return scheduled;
+    }
+
+    /**
+     * 未决授权回收器（Task 10）的第三条 {@code @Scheduled}。
+     *
+     * @return sweep() 上的注解；被删掉时断言直接红并说清后果
+     */
+    private static Scheduled confirmReaperScheduled() throws NoSuchMethodException {
+        Scheduled scheduled = ConfirmReaper.class.getMethod("sweep").getAnnotation(Scheduled.class);
+        assertThat(scheduled)
+            .as("ConfirmReaper.sweep() 上的 @Scheduled 被删了：没人表态的卡会永远挂着待确认").isNotNull();
         return scheduled;
     }
 

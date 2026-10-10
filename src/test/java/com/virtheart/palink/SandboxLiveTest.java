@@ -35,12 +35,13 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>finally 里 release：测试失败也要收容器，否则下一次跑会撞到一个占着 1:1 额度的僵尸行。
  */
 @SpringBootTest(properties = {
-    // 这个上下文连的是 .env 那个库、真集群：两个 @Scheduled 都必须停摆（Ruling 33/Step 4b），
-    // 否则一轮回收会去删真实用户的 Pod、一轮轮询会领走真实任务。
+    // 这个上下文连的是 .env 那个库、真集群：三条 @Scheduled 都必须停摆（Ruling 33/Step 4b），
+    // 否则一轮回收会去删真实用户的 Pod、一轮轮询会领走真实任务、一轮授权清扫会作废开发库里的未决卡。
     // 轮询器的首轮单独用一个旋钮推迟一天（只设间隔的话，上下文起来 5 秒后那一次仍会真的领任务）。
     "palink.sandbox.poll-initial-delay-ms=86400000",
     "palink.sandbox.poll-interval-ms=3600000",
-    "palink.sandbox.reaper-interval-ms=3600000"
+    "palink.sandbox.reaper-interval-ms=3600000",
+    "palink.confirm.reaper-interval-ms=3600000"
 })
 @EnabledIfSystemProperty(named = "palink.sandbox.live", matches = "true")
 class SandboxLiveTest {

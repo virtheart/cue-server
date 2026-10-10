@@ -78,12 +78,15 @@ import static org.assertj.core.api.Assertions.assertThat;
     // 对不上就编译不过去，而不是等用例第一句的库名断言去红。
     "spring.mongodb.uri=mongodb://${MONGO_USERNAME}:${MONGO_PASSWORD}@${MONGO_HOST:127.0.0.1}:27017/"
         + MessageWriterLiveTest.THROWAWAY_DATABASE + "?authSource=${MONGO_AUTH_SOURCE:admin}",
-    // 本类连的是真 .env 那套：两条 @Scheduled 都必须停摆（Ruling 33，与 RealtimeLiveTest 同口径）。
+    // 本类连的是真 .env 那套：三条 @Scheduled 都必须停摆（Ruling 33，与 RealtimeLiveTest 同口径）。
     // 轮询器首轮推迟一天——只设间隔的话，上下文起来 5 秒后那一次仍会真的领走真实用户的任务；
     // 回收器更直接：一轮扫描会把真实用户正在跑的 Pod 删掉。
     "palink.sandbox.poll-initial-delay-ms=86400000",
     "palink.sandbox.poll-interval-ms=3600000",
-    "palink.sandbox.reaper-interval-ms=3600000"
+    "palink.sandbox.reaper-interval-ms=3600000",
+    // Task 10 的未决授权回收器（第三条 @Scheduled）：一轮 sweep 会把 .env 库里过期未决的授权翻成 EXPIRED
+    // 并改写那张卡片消息——本类断言的正是消息写入与推送，绝不该有人在断言之间动同一条集合
+    "palink.confirm.reaper-interval-ms=3600000"
 })
 @EnabledIfSystemProperty(named = "palink.realtime.live", matches = "true")
 class MessageWriterLiveTest {

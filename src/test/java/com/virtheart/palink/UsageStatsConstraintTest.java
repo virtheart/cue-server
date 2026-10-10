@@ -56,7 +56,10 @@ import static org.assertj.core.api.Assertions.assertThat;
     // 门控测试要的是"这两条 SQL 的行为"，不是"整条链路跑起来"；轮询器留在这里会领走真实用户的任务
     "palink.sandbox.poll-initial-delay-ms=86400000",
     "palink.sandbox.poll-interval-ms=3600000",
-    "palink.sandbox.reaper-interval-ms=3600000"
+    "palink.sandbox.reaper-interval-ms=3600000",
+    // Task 10 的未决授权回收器（第三条 @Scheduled）：一轮 sweep 会把 .env 库里过期仍 PENDING 的授权
+    // 翻成 EXPIRED 并去改那张卡，这里同样推迟
+    "palink.confirm.reaper-interval-ms=3600000"
 })
 @EnabledIfSystemProperty(named = "palink.usage.live", matches = "true")
 class UsageStatsConstraintTest {

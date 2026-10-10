@@ -14,11 +14,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 // 领取行为由 TaskPollerTest 验（同步分支，不碰库）。
 // 回收器（Task 14）是这一支计划里第二条 @Scheduled，同一个口径一起管住：那条扫描会读 cue_sandbox 并删 Pod，
 // 而它连的集群就是 .env 里那个，一轮就能把真实用户的沙盒删掉。键名与值由 TaskPollerSchedulingTest 对账。
+// 未决授权回收器（Task 10）是第三条，同样管住：一轮扫描会把库里过期仍 PENDING 的授权翻成 EXPIRED 并改写卡片消息，
+// 而本类的职责仍然只是"上下文接得上"。
 @SpringBootTest(properties = {
     "palink.sandbox.master-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     "palink.sandbox.poll-initial-delay-ms=86400000",
     "palink.sandbox.poll-interval-ms=3600000",
-    "palink.sandbox.reaper-interval-ms=3600000"
+    "palink.sandbox.reaper-interval-ms=3600000",
+    "palink.confirm.reaper-interval-ms=3600000"
 })
 class PalinkApplicationTests {
 
