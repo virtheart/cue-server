@@ -18,6 +18,7 @@ import com.virtheart.palink.entity.AgentTask;
 import com.virtheart.palink.entity.ModelConfig;
 import com.virtheart.palink.entity.Sandbox;
 import com.virtheart.palink.mapper.AgentMapper;
+import com.virtheart.palink.mapper.PendingConfirmMapper;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
@@ -62,6 +63,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -91,6 +93,8 @@ import static org.mockito.Mockito.when;
  *   <li>挂起的另一头：框架说了 {@code PERMISSION_ASKING} 而上下文里却没有 state=ASKING 的调用时，
  *       抛 {@code IllegalStateException}（卡片发不出去，落成 FAILED 比静默"成功但没卡片"好），
  *       沙盒照常在 {@code finally} 里停。</li>
+ *   <li>清会话状态槽那一步自己失败时，"任务边界停沙盒"那句 {@code finally} 照样要跑到
+ *       （Task 3 复核留下的账：清曾经在 guard 之外；Task 9 把它挪进 {@code drive} 的 try 体内）。</li>
  * </ol>
  *
  * <p>模型全部是脚本化的假实现（经 Mockito 的 ModelCatalog/ModelFactory 组装进 ModelRouter），
@@ -132,6 +136,13 @@ class AgentReplyServiceTest {
     private ConfirmService confirmService;
 
     /**
+     * 账本读取（Task 9 的恢复回合用）。本文件全部用例走的都是普通回合，
+     * {@code triggerType} 不是 CONFIRM，所以这个替身一次都不会被问到——它在这里只为了让构造凑得上，
+     * 恢复路径真跑起来的那些在 {@code AgentReplyResumeTest}。
+     */
+    private PendingConfirmMapper pendingMapper;
+
+    /**
      * 框架注册工具时打 INFO、"没有正文"的每一轮 ReAct 还打 WARN，挂起那一轮也打 INFO：
      * 收进内存，裸跑输出保持干净（与 SandboxToolsTest/SandboxToolLoopTest 同一个做法）。
      */
@@ -165,6 +176,7 @@ class AgentReplyServiceTest {
         callLogWriter = mock(CallLogWriter.class);
         lifecycle = mock(SandboxLifecycle.class);
         confirmService = mock(ConfirmService.class);
+        pendingMapper = mock(PendingConfirmMapper.class);
 
         when(agentMapper.selectOne(any())).thenReturn(agent());
         ModelConfig row = new ModelConfig();
@@ -199,8 +211,10 @@ class AgentReplyServiceTest {
         // 同一个 agentMapper 也交给工具工厂：交给工厂而不是另造一个，是为了让"runner 与工具面看的是同一张行"
         // 这件事在对象图上成立（工厂写的那一列与 runner 读的那一列是同一个替身）。
         // 挂起那条用例正是靠这一点来宣布"权限门在场"：agent_update_persona 一次都没写过这张表。
+        // pendingMapper 只在恢复回合被读（Task 9）：本文件全部用例 triggerType 都不是 CONFIRM，
+        // 这个替身一次都不会被问到，恢复路径真跑起来的那些在 AgentReplyResumeTest。
         return new AgentReplyService(messageWriter, agentMapper, catalog, modelFactory, callLogWriter,
-            new SandboxToolFactory(lifecycle, agentMapper), lifecycle, stateStore, confirmService);
+            new SandboxToolFactory(lifecycle, agentMapper), lifecycle, stateStore, confirmService, pendingMapper);
     }
 
     private static Agent agent() {
@@ -566,6 +580,33 @@ class AgentReplyServiceTest {
         verify(confirmService, never()).openCard(any(), any(), any());
         verify(messageWriter, never()).append(any(), any(), any(), any(), any(), any());
         verify(lifecycle).release(sandbox, "");
+    }
+
+    /**
+     * 清状态槽那一步自己炸了，也不能把"任务边界停沙盒"一起带走（Task 3 复核留下的账，Task 9 结清）。
+     *
+     * <p>清曾经在 {@code try/finally} <b>之外</b>：store 抛异常时那句 {@code finally} 压根没开始，
+     * 沙盒就留在 RUNNING 上等回收器。Task 9 把 run() 拆成两条路时把它挪进 guard 内、{@code call} 之前，
+     * 顺序没变（builder 与 {@code build()} 都不读状态，读发生在每次 call 的
+     * {@code activateSlotForContext}），漏停沙盒的口子堵上了。把那一行挪回 guard 之外，
+     * 这条就红在"release 一次都没发生"。
+     */
+    @Test
+    void 清状态槽失败也要在finally里停沙盒() {
+        stubHistory();
+        when(modelFactory.create(any())).thenReturn(new ScriptedModel());
+        Sandbox sandbox = running();
+        when(lifecycle.currentFor(3L)).thenReturn(sandbox);
+        AgentStateStore broken = spy(new InMemoryAgentStateStore());
+        doThrow(new IllegalStateException("store 挂了")).when(broken).delete(any(), any());
+
+        assertThatThrownBy(() -> service(broken).run(task()))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("store 挂了");
+
+        // 异常照原样传出去（任务落 FAILED），沙盒仍在 finally 里以空串停
+        verify(lifecycle).release(sandbox, "");
+        verify(messageWriter, never()).append(any(), any(), any(), any(), any(), any());
     }
 
     @Test

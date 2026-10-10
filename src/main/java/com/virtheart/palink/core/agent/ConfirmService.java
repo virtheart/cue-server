@@ -11,7 +11,10 @@ import com.virtheart.palink.entity.Agent;
 import com.virtheart.palink.entity.AgentTask;
 import com.virtheart.palink.entity.PendingConfirm;
 import com.virtheart.palink.mapper.PendingConfirmMapper;
+import io.agentscope.core.event.ConfirmResult;
+import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.UserMessage;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.bson.Document;
@@ -22,6 +25,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static com.mongodb.client.model.Filters.eq;
@@ -112,8 +116,9 @@ public class ConfirmService {
      * @param task  当前任务（提供 conversationId / agentId / userId）
      * @param agent 当前档案，且必须是<b>已反映本轮已生效的 persona 写入</b>的那一行：恢复回合
      *              （Task 9）里第一次提议被批准后工具会写 {@code cue_agent}，第二次提议的旧值要取写后的
-     *              新值——沿用进任务时读到的那一份，卡片就是在让用户点头一件已经改掉的事
-     *              （Task 9 的验收条件之一，本任务只留话不实现）
+     *              新值——沿用进任务时读到的那一份，卡片就是在让用户点头一件已经改掉的事。
+     *              这一点由调用方保证：{@code AgentReplyService.handleAsking} 在发卡片前按
+     *              {@code (id, userId)} 重读一次档案，读不到才退回手上那一份
      * @param block 被挂起的调用
      * @return 落库后的行（messageId 已回填成卡片消息的 id）
      */
@@ -141,6 +146,54 @@ public class ConfirmService {
         row.setMessageId(doc.getObjectId("_id").toHexString());
         pendingMapper.updateById(row);
         return row;
+    }
+
+    /**
+     * 把一次表态变成框架要的第二次调用输入。
+     *
+     * <p>{@code proposed} 里存的是<b>整个</b> ToolUseBlock（id + name + input）：框架按 id 配对，
+     * 只存参数就配不上（spec §4.1）。
+     *
+     * <p><b>content 必须一并重建，这不是讲究而是框架要求</b>：执行工具前校验的是
+     * {@code toolCall.getContent()} 那段 JSON 文本，不是 input（{@code ToolExecutor.java:204} →
+     * {@code ToolValidator.validateInput(String, Map)}），而 {@code ToolUseBlock} 的构造<b>不会</b>
+     * 从 input 反推 content（{@code ToolUseBlock.java:99-119}，{@code :113} 把 content 原样收下）。
+     * 少了这一段时实测报 {@code Schema validation error: argument "content" is null}
+     * （{@code ToolValidator.java:103-105} 把异常折成这句话返回，{@code ToolExecutor} 于是回一条
+     * 错误的工具结果），结果是"用户点了同意、工具一次都没跑"。文本从<b>账本里的 input</b> 无损重建
+     * （Task 6 的裁定：不许退回 {@code block.getContent()}——那次提议的 input 在框架里被防御拷贝成
+     * HashMap，按键取第一个键取值都是掷硬币）。
+     *
+     * <p>这条 {@link UserMessage} <b>不带正文</b>，是核过框架的：空 content 被构造直接收下
+     * （{@code Msg.java:149-153} 把 null 折成空表，{@code :166} 调用的
+     * {@code validateRoleContent} 在 {@code :181-183} 遇到空 content 直接 return），而 HITL 那一条
+     * 分支压根不把这封信追加进上下文（{@code ReActAgent.java:1752-1756} 只调
+     * {@code validateAndAcceptConfirmResults} 与 {@code resumeAgent()}，{@code addToContext} 只出现在
+     * :1747 与 :1766 那两条普通分支）。所以不需要占位文本：这条不是给人看的消息，是配对用的信封，
+     * 塞一句假话反倒会被模型当人话读进去。
+     *
+     * <p>用的是 {@code ConfirmResult} 的<b>两参</b>构造（{@code ConfirmResult.java:48-50}，
+     * {@code rules} 为 null）：本产品没有"以后都允许这一类操作"这个选项，用户点头的只<b>这一次</b>。
+     * 框架只在 rules 非空时才往权限引擎里加规则（{@code ReActAgent.java:1978-1982}），于是恢复回合
+     * 沿用挂起那轮落库的同一张表，<b>不会被 enrich</b>——恢复路径第一次真跑时核对的就是这件事
+     * （派发补充 §4），断言在 {@code AgentReplyResumeTest}。
+     *
+     * @param row       那条未决授权（{@link PendingConfirm#getProposed()} 是当初 park 住的那次调用）
+     * @param confirmed 用户是否同意；只有 {@link ConfirmStates#ALLOWED} 才是 true
+     * @return 只带 confirm 元数据的用户消息，直接递给 {@code ReActAgent.call(msgs, ctx)}
+     */
+    public Msg resumeInput(PendingConfirm row, boolean confirmed) {
+        JSONObject block = JSONUtil.parseObj(row.getProposed());
+        // JSONObject 本身就是一个 Map<String,Object>，交出去由 ToolUseBlock 做防御拷贝。
+        // 数字这一路对得上是核过的：hutool 把 26 读回 Integer，而框架把 input 里的值按参数的声明类型
+        // 转换（ToolMethodInvoker.java:310 → JsonUtils.getJsonCodec().convertValue(value, paramType)），
+        // PersonaTools 的 age/expect_age 都是 Integer，所以既不丢精度也不会类型不符。
+        JSONObject input = block.getJSONObject("input");
+        ToolUseBlock toolCall = new ToolUseBlock(block.getStr("id"), block.getStr("name"), input,
+            JSONUtil.toJsonStr(input), null);
+        return UserMessage.builder()
+            .metadata(Map.of(Msg.METADATA_CONFIRM_RESULTS, List.of(new ConfirmResult(confirmed, toolCall))))
+            .build();
     }
 
     /**
