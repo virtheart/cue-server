@@ -152,17 +152,26 @@ public class MessageWriter {
      * @param messageId      消息 id
      * @param content        新 content，整份替换
      * @return 改完后的那条消息（AFTER 版本：调用方按它取 seq 与 type）
-     * @throws IllegalStateException 会话不存在（改之前就抛，消息一个字都没动），或消息不存在（同样什么都没改成）
+     * @throws IllegalStateException 会话不存在（改之前就抛，消息一个字都没动），或消息不存在（同样什么都没改成）；
+     *         id 空白或不是合法 ObjectId 也走这两条——账本里的 {@code message_id} 按设计可以是空串
+     *         （卡片没落成的那类行由 T10 按 TTL 收），那种行就是"消息不存在"，不是参数格式错误
      */
     public Document updateAndPublish(String conversationId, String messageId, String content) {
-        Document conversation = conversations().find(eq("_id", new ObjectId(conversationId))).first();
+        // 两个 id 都先过 ObjectId.isValid 再进 not-found 分支：new ObjectId("") 当场抛
+        // IllegalArgumentException("state should be: hexString has 24 characters")，那句既不是下面两条
+        // IllegalStateException，也说不清是什么不见了——而"各自说清少了什么"正是这两条分支的全部意义。
+        Document conversation = ObjectId.isValid(conversationId)
+            ? conversations().find(eq("_id", new ObjectId(conversationId))).first()
+            : null;
         if (conversation == null) {
             throw new IllegalStateException("会话不存在：" + conversationId);
         }
         Date now = new Date();
-        Document updated = messages().findOneAndUpdate(eq("_id", new ObjectId(messageId)),
-            combine(set("content", content), set("updateTime", now)),
-            new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER));
+        Document updated = ObjectId.isValid(messageId)
+            ? messages().findOneAndUpdate(eq("_id", new ObjectId(messageId)),
+                combine(set("content", content), set("updateTime", now)),
+                new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER))
+            : null;
         if (updated == null) {
             throw new IllegalStateException("消息不存在，改不了：" + messageId);
         }
@@ -187,7 +196,9 @@ public class MessageWriter {
             realtimePublisher.publish(userId, event);
         }
         catch (RuntimeException ex) {
-            log.warn("新消息事件推送失败，不影响落库 user={} type={}", userId, event.type(), ex);
+            // 文案按真实覆盖面写：这个兜底从 Task 7 起同时兜 message.created 与 message.updated，
+            // 再留一句"新消息事件推送失败"就是在描述另一条路径——排查时按这句话去找 append，会找错地方。
+            log.warn("消息事件推送失败，不影响落库 user={} type={}", userId, event.type(), ex);
         }
     }
 

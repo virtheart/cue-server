@@ -39,17 +39,26 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 发布钩子的两条行为（spec §3.3：{@code append} 是唯一发布点）：
- * ① 正常路径——落库成功 ⇒ 恰一条 {@code message.created}，字段取自会话文档与那一份 digest；
- * ② 推送口抛异常——返回值、落库、调用方都不受任何影响。
+ * 发布钩子的两条行为（口径与 {@code MessageWriter} 的类注释同一份：spec §3.3 的发布点在这个类里——
+ * 新消息由 {@code append} 发 {@code message.created}，改一条已存在的消息由 {@code updateAndPublish}
+ * 发 {@code message.updated}；"append 是唯一发布点"是 Task 7 之前的旧说法，留着就是注释说谎）：
+ * ① 正常路径——落库成功 ⇒ 恰一条对应事件，字段取自会话文档与那一份 digest（append）
+ *    或改完之后那一份文档（updateAndPublish）；
+ * ② 推送口抛异常——返回值、落库、调用方都不受任何影响；两条路径各钉一条，
+ *    共用 {@code publishQuietly} 这个事实必须由两边各自挡住，否则只测 append 那半等于
+ *    update 那半没门（spec §6 明写"落库成功才推、推失败不影响落库"）。
  *
- * <p>{@code updateAndPublish}（Task 7：改一条已存在的消息）的四条：
+ * <p>{@code updateAndPublish}（Task 7：改一条已存在的消息）的七条：
  * ① 改的就是按 {@code _id} 定位的那一条，并推恰一条 {@code message.updated}，
  *    {@code seq}/{@code type} 取自 findOneAndUpdate 的 AFTER 文档；
  * ② 会话集合<b>一个写方法都不许碰到</b>——会话行只被读一次（取 userId），
  *    顺手 $inc 一个 nextSeq 等于给会话插入一条并不存在的消息；
  * ③ 消息不存在 ⇒ 抛；④ 会话不存在 ⇒ 也抛，而且<b>抛在改消息之前</b>：
- *    卡已改而没人被叫醒是最难查的半状态，这条路径宁可什么都不改。
+ *    卡已改而没人被叫醒是最难查的半状态，这条路径宁可什么都不改；
+ * ⑤ 推失败 ⇒ 照 ② 那条的口径，改消息这一侧不受影响；
+ * ⑥⑦ {@code messageId}／{@code conversationId} 空白或不是合法 ObjectId ⇒ 按"那一头不存在"报，
+ *    而不是让 {@code new ObjectId("")} 先抛 {@code IllegalArgumentException: state error}
+ *    （{@code message_id} 按设计可以是空串，见 {@code ConfirmService} 卡片没落成的那类行）。
  *
  * <p>替身口径：手动构造 {@code MessageWriter}（mongoClient=null）并以匿名子类覆写
  * {@code conversations()/messages()} 两个公开访问口——本仓没有可用的 Mongo 测试面，
@@ -58,7 +67,8 @@ import static org.mockito.Mockito.when;
  *
  * <p>断言一律落在<b>生产代码真造出来的东西</b>上：返回的文档、{@link RecordingPublisher} 收到的事件、
  * 交给集合的那份 Bson——不是落在"桩被交代返回了什么"上。"改完之后库里那条真的变了""会话文档一个字段
- * 都没动"这两件事替身验不了，归 {@code RealtimeLiveTest} 的真 Mongo 门控用例。
+ * 都没动"这两件事替身验不了，归 {@code MessageWriterLiveTest} 的真 Mongo 门控用例（fix round 1 起它住在那儿，
+ * 写入落一次性库 {@code cue_probe_t7}；{@code RealtimeLiveTest} 回到只跑 WS 探针、零写入）。
  */
 class MessageWriterRealtimeTest {
 
@@ -148,17 +158,7 @@ class MessageWriterRealtimeTest {
     @Test
     void 发布抛异常不影响消息落库与返回的seq() {
         stubConversation(8L);
-        RealtimePublisher exploding = new RealtimePublisher() {
-            @Override
-            public void publish(long userId, RealtimeEvent event) {
-                throw new RuntimeException("推送口炸了");
-            }
-
-            @Override
-            public boolean isOnline(long userId) {
-                return false;
-            }
-        };
+        RealtimePublisher exploding = explodingPublisher();
 
         AtomicReference<Document> returned = new AtomicReference<>();
         assertThatCode(() -> returned.set(
@@ -179,9 +179,115 @@ class MessageWriterRealtimeTest {
             .as("发布失败必须留下恰好一条 WARN：失败信号不吞掉、也不重复刷屏（测试输出改由内存捕获）")
             .singleElement()
             .satisfies(event -> {
-                assertThat(event.getFormattedMessage()).contains("新消息事件推送失败", "user=7");
+                // startsWith 而不是 contains：旧文案"新消息事件推送失败"里就含着"消息事件推送失败"，
+                // 用 contains 的话这条断言在改文案前后都绿——那等于没钉住任何东西。
+                assertThat(event.getFormattedMessage()).startsWith("消息事件推送失败").contains("user=7");
                 assertThat(event.getThrowableProxy()).isInstanceOf(ThrowableProxy.class);
             });
+    }
+
+    /**
+     * spec §6 的另外那半（Task 7 fix round 1 补的覆盖）：<b>推失败不影响改消息</b>。
+     *
+     * <p>此前四条 {@code updateAndPublish} 用例用的都是永不抛的 {@link RecordingPublisher}，
+     * "推失败"只在 append 路径上有测试。行为本身是对的（两条路径共用 {@code publishQuietly}），
+     * 但没东西挡住将来有人把这里改成直接调 {@code realtimePublisher.publish}、或把发布挪出 guard——
+     * 那正是"卡已经改完了，调用方却因为推送抖动拿到一个异常"的组合，端上会以为这次同意没成功。
+     */
+    @Test
+    void 发布抛异常不影响改消息与返回的文档() {
+        String content = "{\"status\":\"ALLOWED\"}";
+        stubConversationRead(new Document("userId", USER_ID));
+        Document afterImage = new Document("_id", new ObjectId(MESSAGE_ID))
+            .append("seq", 8L)
+            .append("type", "AUTHORIZATION")
+            .append("content", content);
+        stubMessageAfterImage(afterImage);
+
+        AtomicReference<Document> returned = new AtomicReference<>();
+        assertThatCode(() -> returned.set(
+            writerWith(explodingPublisher()).updateAndPublish(CONVERSATION_ID, MESSAGE_ID, content)))
+            .as("改消息这条路径同样由本类兜住推送失败：推不出去不等于这次修改失败")
+            .doesNotThrowAnyException();
+
+        assertThat(returned.get())
+            .as("返回的还是那条 after-image：Task 8 要从它身上取 seq/type 并按 id 排队入队，推送抖动不许把它换成异常")
+            .isSameAs(afterImage);
+
+        ArgumentCaptor<Bson> update = ArgumentCaptor.forClass(Bson.class);
+        verify(messages).findOneAndUpdate(any(Bson.class), update.capture(), any(FindOneAndUpdateOptions.class));
+        assertThat(update.getValue().toBsonDocument().getDocument("$set").getString("content").getValue())
+            .as("交给集合的 content 就是新那一份：不许因为推失败就少写或回滚")
+            .isEqualTo(content);
+
+        assertThat(logs.list)
+            .filteredOn(event -> event.getLevel() == Level.WARN)
+            .as("恰好一条 WARN——失败信号不吞掉，也不因为共用一个兜底就刷成两条")
+            .singleElement()
+            .satisfies(event -> {
+                assertThat(event.getFormattedMessage())
+                    .as("这条 WARN 得说清炸的是哪一类事件：type=message.updated 认不出来就等于两条路径共用一句没法定位的话")
+                    .startsWith("消息事件推送失败")
+                    .contains("user=7", "type=message.updated");
+                assertThat(event.getThrowableProxy()).isInstanceOf(ThrowableProxy.class);
+            });
+    }
+
+    /**
+     * 空白/非法的 {@code messageId} 走"消息不存在"那条文案，而不是 {@code new ObjectId("")} 的
+     * {@code IllegalArgumentException: state error}（Task 7 fix round 1，Minor 7）。
+     *
+     * <p>这不是臆造的入参：{@code cue_pending_confirm.message_id} 按设计可以是空串（卡片没落成的那类行
+     * 由 T10 按 TTL 收），拿这种行去调本方法就是现状里那句谁也看不懂的 "state error"——
+     * 与派发补充 §4"两次抛各自说清是什么不见了"直接对着干。
+     */
+    @Test
+    void 空白或非法的messageId按消息不存在报而不是ObjectId自爆() {
+        stubConversationRead(new Document("userId", USER_ID));
+        // 桩给的是"改得到"的文档：红的时候这里连调用都发不出去，绿了才证明报错来自 guard 而不是过滤器
+        stubMessageAfterImage(new Document("_id", new ObjectId(MESSAGE_ID)).append("seq", 8L)
+            .append("type", "AUTHORIZATION").append("content", "{}"));
+
+        assertThatThrownBy(() -> writerWith(publisher).updateAndPublish(CONVERSATION_ID, "", "{\"status\":\"ALLOWED\"}"))
+            .as("空串 messageId：要的是说清少了什么的那条 IllegalStateException")
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("消息不存在")
+            .hasMessageContaining("改不了");
+        assertThatThrownBy(() -> writerWith(publisher)
+            .updateAndPublish(CONVERSATION_ID, "not-an-object-id", "{\"status\":\"ALLOWED\"}"))
+            .as("非 24 位十六进制的 messageId 同一口径：那一头不存在，不是参数格式错误那种自爆")
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("消息不存在");
+
+        assertThat(publisher.events).as("两次都没改成，就没有事件可推").isEmpty();
+        verify(messages, never()).findOneAndUpdate(any(Bson.class), any(Bson.class),
+            any(FindOneAndUpdateOptions.class));
+    }
+
+    /**
+     * 会话 id 空白/非法 ⇒ 按"会话不存在"报（与 {@link #空白或非法的messageId按消息不存在报而不是ObjectId自爆}
+     * 同一个 guard，只是那一头换成会话），而且<b>消息一个字都没改</b>：
+     * 顺序纪律（先读会话再改消息）不许因为 id 不合法就退化成"跳过会话读、直接改消息"。
+     */
+    @Test
+    void 空白或非法的conversationId按会话不存在报且一个字都没改() {
+        stubConversationRead(new Document("userId", USER_ID));
+        stubMessageAfterImage(new Document("_id", new ObjectId(MESSAGE_ID)).append("seq", 8L)
+            .append("type", "AUTHORIZATION").append("content", "{}"));
+
+        assertThatThrownBy(() -> writerWith(publisher).updateAndPublish("", MESSAGE_ID, "{\"status\":\"ALLOWED\"}"))
+            .as("空串 conversationId 同样是 IllegalStateException(\"会话不存在：\")，不是 state error")
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("会话不存在");
+        assertThatThrownBy(() -> writerWith(publisher)
+            .updateAndPublish("no-such-id", MESSAGE_ID, "{\"status\":\"ALLOWED\"}"))
+            .as("非法会话 id 不许被当成\"归属拿不到就不推\"的静默路径")
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("会话不存在");
+
+        assertThat(publisher.events).as("抛了就没有事件可推").isEmpty();
+        verify(messages, never()).findOneAndUpdate(any(Bson.class), any(Bson.class),
+            any(FindOneAndUpdateOptions.class));
     }
 
     @Test
@@ -300,6 +406,24 @@ class MessageWriterRealtimeTest {
             @Override
             public MongoCollection<Document> messages() {
                 return messages;
+            }
+        };
+    }
+
+    /**
+     * 一调用就炸的发布口：两条"推失败"用例（append 与 updateAndPublish）共用这一个形状——
+     * 它们要验的是同一个兜底（{@code publishQuietly}），换个事件名不该多出第二套断言。
+     */
+    private static RealtimePublisher explodingPublisher() {
+        return new RealtimePublisher() {
+            @Override
+            public void publish(long userId, RealtimeEvent event) {
+                throw new RuntimeException("推送口炸了");
+            }
+
+            @Override
+            public boolean isOnline(long userId) {
+                return false;
             }
         };
     }

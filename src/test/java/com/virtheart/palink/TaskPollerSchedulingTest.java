@@ -71,6 +71,9 @@ class TaskPollerSchedulingTest {
         K8sClusterRegisterTest.class,
         AvatarBackfillTest.class,
         RealtimeLiveTest.class,
+        // Task 7 fix round 1：真 Mongo 写探针从 RealtimeLiveTest 搬出来单立一个类（一次性库），
+        // 它同样是 @SpringBootTest 且连的是 .env 那套，照样要停住两条 @Scheduled。
+        MessageWriterLiveTest.class,
         UsageStatsConstraintTest.class,
         PersonaSchemaConstraintTest.class);
 
