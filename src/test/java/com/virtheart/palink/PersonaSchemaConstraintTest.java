@@ -1,7 +1,15 @@
 package com.virtheart.palink;
 
+import com.virtheart.palink.core.agent.AgentPermissions;
+import com.virtheart.palink.core.agent.ConfirmService;
+import com.virtheart.palink.core.model.MessageWriter;
+import com.virtheart.palink.entity.Agent;
+import com.virtheart.palink.entity.AgentTask;
 import com.virtheart.palink.entity.PendingConfirm;
 import com.virtheart.palink.mapper.PendingConfirmMapper;
+import io.agentscope.core.message.ToolUseBlock;
+import org.bson.Document;
+import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -24,10 +32,14 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * V3 的三处改动在真实 MySQL 上过一遍：{@code cue_agent} 四列不写时落成什么、
- * {@code cue_pending_confirm} 的三条索引各自覆盖哪些列、{@code uk_tool_call} 的幂等、
+ * {@code cue_pending_confirm} 的三条索引各自覆盖哪些列、{@code openCard} 生成的那一行真的插得进这张表、
+ * {@code uk_tool_call} 的幂等、
  * 状态那条前置 UPDATE（PENDING 与 deleted=0 两个条件）、{@code agentscope_sessions} 的
  * {@code version} 列与三列主键。
  *
@@ -49,6 +61,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * <p><b>它证明什么</b>（单测证明不了的）：{@code gender} 的默认值真是 'UNKNOWN' 而不是空串、
  * {@code age} 与 {@code persona} 默认落成 NULL 而 {@code likes} 落成空串、
+ * {@code openCard} 交出去的那一行（{@code message_id} 以空串占位）真的插得进
+ * {@code cue_pending_confirm.message_id} 那条 NOT NULL 且没有默认值的列——同一份行只要把那一列留成
+ * null，MyBatis-Plus 就把它整个从 INSERT 里省掉，库里当场 {@code ERROR 1364}（桩在 mapper 上的
+ * 单测永远看不见这件事），
  * {@code uk_tool_call} 第二次插真的撞唯一键、{@code cue_pending_confirm} 三条索引的列序就是那三问各要的那份、
  * {@code agentscope_sessions} 的 {@code version} 列真的存在（缺了它 AgentScope 会在启动里
  * ALTER 我们的表）、{@code toTerminal} 对已非 PENDING 的行与 {@code deleted=1} 的行都真的返回 0。
@@ -62,6 +78,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * {@code getGeneratedKeys()}，{@code cue_pending_confirm} 走 mapper 回填的 id），{@code @AfterEach}
  * 物理删净；{@code cue_agent} 带 {@code @TableLogic}，走 mapper 会落成 {@code deleted=1} 的残行，所以用裸 JDBC。
  * WHERE 里只有 id，按 {@code user_id} 整段删的口径已经去掉——那个号段后续任务的门控测试也在种行。
+ * 唯一碰 {@code ConfirmService} 的那条用例把 {@link MessageWriter} 打成桩，所以 Mongo 一个字都不写：
+ * 这一条要问的是 MySQL 那一侧插不插得进去。
  */
 @SpringBootTest(properties = {
     "palink.sandbox.poll-initial-delay-ms=86400000",
@@ -154,6 +172,46 @@ class PersonaSchemaConstraintTest {
                 .containsEntry("idx_conversation_status", "conversation_id,status")
                 .containsEntry("idx_status_expires", "status,expires_at");
         }
+    }
+
+    /**
+     * {@code ConfirmService.openCard} 生成的那一行真的插得进 V3 的 {@code cue_pending_confirm}：
+     * 走<b>真实 mapper + 真实 openCard</b>，跑完按回填的 id 读回、再由 {@code @AfterEach} 删净。
+     *
+     * <p>为什么只有这一层抓得住这个 bug：{@code message_id} 是 {@code NOT NULL} 且没有默认值，
+     * 而 MyBatis-Plus 把 null 字段整个从 INSERT 里省掉（yaml 的 db-config 没有 insert-strategy 覆盖），
+     * 于是留 null 就是 {@code ERROR 1364} —— 每一次 ASKING 都任务失败、用户永远等不到卡片。
+     * mapper 打桩的那一层永远看不见它。
+     *
+     * <p>为什么让 openCard 自己造那一行，而不是在测试里照抄一份列清单：抄的那份和 openCard 会在
+     * 六个任务里漂移，到那时这里绿着而生产仍然是死的。行由生产代码生成，这一条才跟着它一起红。
+     */
+    @Test
+    void openCard那一行真插得进V3并回填messageId() {
+        // MessageWriter 打桩：这一条只问 MySQL 插不插得进去，不该往他的开发库里塞一条会话消息
+        MessageWriter writer = mock(MessageWriter.class);
+        ObjectId cardId = new ObjectId();
+        when(writer.append(any(), any(), any(), any(), any(), any())).thenReturn(new Document("_id", cardId));
+        AgentTask task = new AgentTask();
+        task.setConversationId("507f1f77bcf86cd799439011");
+        task.setAgentId(9202L);
+        task.setUserId(USER_ID);
+        Agent agent = new Agent();
+        agent.setId(9202L);
+        agent.setUserId(USER_ID);
+        agent.setName("schema-probe");
+
+        PendingConfirm row = new ConfirmService(pendingMapper, writer).openCard(task, agent,
+            new ToolUseBlock("tc-opencard-" + System.nanoTime(), AgentPermissions.PERSONA_TOOL,
+                Map.of("age", 26)));
+        insertedIds.add(row.getId());
+
+        assertThat(row.getId()).as("自增 id 要当场回填：@AfterEach 只按它删，删不掉就是给下一遍留残行").isNotNull();
+        PendingConfirm stored = pendingMapper.selectById(row.getId());
+        // 回填真的发生过（不是"那一列一直是空串"），卡片指向的就是 append 回来的那条消息
+        assertThat(stored.getMessageId()).isEqualTo(cardId.toHexString());
+        assertThat(stored.getStatus()).isEqualTo("PENDING");
+        assertThat(stored.getToolName()).isEqualTo(AgentPermissions.PERSONA_TOOL);
     }
 
     @Test

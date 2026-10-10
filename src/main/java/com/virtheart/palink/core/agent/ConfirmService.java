@@ -72,11 +72,13 @@ public class ConfirmService {
         return new JSONObject()
             .set("toolCallId", block.getId())
             .set("toolName", block.getName())
-            // 标题看"这次调用里有没有被提议的 persona 键"，而不是第一个键：真实的提议总是带着
-            // expect_* 那几个复核值，它们在这份 HashMap 里可能排在最前面，跟着首个键走
-            // 同一份内容就会在"想更新自己的设定"和"想执行一个操作"之间来回跳。
-            .set("title", fields.isEmpty()
-                ? "「" + agent.getName() + "」想执行一个操作" : "「" + agent.getName() + "」想更新自己的设定")
+            // 标题按**工具名**判，不按"这次有没有被提议的 persona 键"判：退化情形是四个提议值全为 null
+            // （PersonaTools 把 null 当"不改这一列"），那时 fields 为空而 toolName 明明写着
+            // agent_update_persona——跟着 fields 走，卡片就会说"想执行一个操作"，那是卡片在说谎。
+            // 也不能跟着第一个键走：真实的提议总是带着 expect_* 那几个复核值，而框架把 input 防御拷贝成
+            // HashMap，expect_persona 在哈希序里正好排在 persona 前面。
+            .set("title", AgentPermissions.PERSONA_TOOL.equals(block.getName())
+                ? "「" + agent.getName() + "」想更新自己的设定" : "「" + agent.getName() + "」想执行一个操作")
             .set("status", status)
             .set("fields", fields)
             .toString();
@@ -88,10 +90,18 @@ public class ConfirmService {
      * <p>顺序是"先插账本、再发消息、最后回填 messageId"：反过来一旦账本插入失败，会话里就留下
      * 一张点了没反应的卡片——那比少一张卡更糟。
      *
+     * <p>另一个方向也要知道：插入成功而 {@code append} 抛（Mongo 挂了）时，账本里留下一条
+     * {@code message_id} 仍是空串的 PENDING 行——没有卡片指着它，Task 8 点不动它，
+     * 最终由 Task 10 的回收器按 {@code expires_at} 作废。这里不加 try/catch、不做补偿、不回滚：
+     * 那一行是"没落成卡片的挂起"，作废路径本来就是为它存在的，多删一次反而要把它抹掉。
+     *
      * @param task  当前任务（提供 conversationId / agentId / userId）
-     * @param agent 当前档案
+     * @param agent 当前档案，且必须是<b>已反映本轮已生效的 persona 写入</b>的那一行：恢复回合
+     *              （Task 9）里第一次提议被批准后工具会写 {@code cue_agent}，第二次提议的旧值要取写后的
+     *              新值——沿用进任务时读到的那一份，卡片就是在让用户点头一件已经改掉的事
+     *              （Task 9 的验收条件之一，本任务只留话不实现）
      * @param block 被挂起的调用
-     * @return 落库后的行
+     * @return 落库后的行（messageId 已回填成卡片消息的 id）
      */
     public PendingConfirm openCard(AgentTask task, Agent agent, ToolUseBlock block) {
         PendingConfirm row = new PendingConfirm();
@@ -104,6 +114,12 @@ public class ConfirmService {
             .set("id", block.getId()).set("name", block.getName()).set("input", block.getInput())));
         row.setStatus(ConfirmStates.PENDING);
         row.setExpiresAt(LocalDateTime.now().plusMinutes(ConfirmPolicy.TTL_MINUTES));
+        // 空串而不是 null 是 DDL 层定的：V3 的 message_id 是 NOT NULL 且没有默认值，而 MyBatis-Plus
+        // 把值为 null 的字段整个从 INSERT 里省掉（application.yaml 的 db-config 没有 insert-strategy
+        // 覆盖），留 null 就是真库上的 ERROR 1364——每一次 ASKING 都任务失败，用户永远等不到卡片。
+        // "卡片消息还没落成"在本仓就叫空串（Agent.avatar、likes 都是空串=没有）。列保持 NOT NULL
+        // 无默认是对的：账本行必须说得出它指向哪张卡片，所以要动的这一侧是 Java，不是已经应用过的 V3。
+        row.setMessageId("");
         pendingMapper.insert(row);
 
         Document doc = messageWriter.append(task.getConversationId(), "AGENT",

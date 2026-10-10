@@ -19,12 +19,14 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -98,6 +100,9 @@ class ConfirmCardTest {
         assertThat(json.getJSONArray("fields").getJSONObject(0).getStr("newValue")).isEqualTo("26");
         // 没提议的性别不许出现
         assertThat(json.toString()).doesNotContain("性别");
+        // 卡片的顶层形状钉死：那五键就是全部，别处再塞一个键（最典型的是提示词文本或模型的原话）
+        // 就等于让用户点头的东西和恢复时执行的东西不再是同一份数据
+        assertThat(json.keySet()).containsExactlyInAnyOrder("toolCallId", "toolName", "title", "status", "fields");
     }
 
     @Test
@@ -186,12 +191,41 @@ class ConfirmCardTest {
         assertThat(labelsOf(json)).containsExactly("人格描述");
     }
 
+    /**
+     * 退化形状：调的确实是 {@code agent_update_persona}，但四个提议值全是 null（一个都不改）。
+     *
+     * <p>标题按<b>工具名</b>判，所以这张卡仍然说"更新自己的设定"——判据换成"fields 非空"时它就掉到
+     * "想执行一个操作"，而 {@code toolName} 明明写着 persona 工具，那是卡片在说谎。
+     * fields 保持为空是对的（没有一行会真被写进档案），但卡片照发：用户必须能拒绝，
+     * 批准后工具回 {@code nothing_to_change} 是可接受的结果。
+     */
+    @Test
+    void 四个提议值全为null时标题仍说设定而fields仍为空() {
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("gender", null);
+        input.put("age", null);
+        input.put("likes", null);
+        input.put("persona", null);
+        JSONObject json = card(new ToolUseBlock("call-11", AgentPermissions.PERSONA_TOOL, input));
+
+        assertThat(json.getStr("title")).isEqualTo("「小联」想更新自己的设定");
+        assertThat(json.getJSONArray("fields")).isEmpty();
+    }
+
     @Test
     void openCard先落账本再发卡片并回填messageId() {
         PendingConfirmMapper mapper = mock(PendingConfirmMapper.class);
         MessageWriter writer = mock(MessageWriter.class);
         ObjectId cardId = new ObjectId();
         when(writer.append(any(), any(), any(), any(), any(), any())).thenReturn(new Document("_id", cardId));
+        // 记下 insert 被调用**当时**的 message_id：openCard 回填的是同一个实例，事后从 captor 里读
+        // 只会读到已经填好的那个 ObjectId（第一版就是这么写的，红在"expected "" but was 那个 hex"上），
+        // 那等于什么都没钉
+        AtomicReference<String> messageIdAtInsert = new AtomicReference<>();
+        doAnswer(invocation -> {
+            messageIdAtInsert.set(((PendingConfirm) invocation.getArgument(0)).getMessageId());
+            return 1;
+        }).when(mapper).insert(any(PendingConfirm.class));
         LocalDateTime before = LocalDateTime.now();
 
         PendingConfirm row = new ConfirmService(mapper, writer)
@@ -202,6 +236,12 @@ class ConfirmCardTest {
         // 顺序本身：插入 → 发消息 → 回填。把 insert 挪到 append 之后，这一条就红
         InOrder ordered = inOrder(mapper, writer);
         ordered.verify(mapper).insert(any(PendingConfirm.class));
+        // 交给 insert 的那一瞬 message_id 必须是空串而不是 null：V3 那一列 NOT NULL 且没有默认值，
+        // 而 MyBatis-Plus 把 null 字段整个从 INSERT 里省掉（yaml 的 db-config 没有 insert-strategy
+        // 覆盖）——留 null 在真库上就是 ERROR 1364、每一次 ASKING 都任务失败。
+        // 这一条只钉形状，"空串真插得进去"由门控的 PersonaSchemaConstraintTest 在真库上钉。
+        assertThat(messageIdAtInsert.get())
+            .as("账本行以空串占位交给 insert（null 会被 MyBatis-Plus 整列省掉）").isEqualTo("");
         ordered.verify(writer).append(eq(CONVERSATION), eq("AGENT"), eq(1L), eq("AUTHORIZATION"),
             anyString(), eq("FINAL"));
         ordered.verify(mapper).updateById(any(PendingConfirm.class));

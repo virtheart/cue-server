@@ -19,6 +19,7 @@ import com.virtheart.palink.entity.ModelConfig;
 import com.virtheart.palink.entity.Sandbox;
 import com.virtheart.palink.mapper.AgentMapper;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -87,6 +88,9 @@ import static org.mockito.Mockito.when;
  *   <li>模型提议改自己的设定时被权限表 park 住：runner 认出 {@code PERMISSION_ASKING}，把那份挂起的
  *       调用交给 {@code ConfirmService}，且不写正文、不让工具执行。这条还替 Task 4 记的那笔账收尾
  *       （M4：builder 上 {@code .permissionContext(..)} 那一行被删掉时，之前没有任何用例看得见）。</li>
+ *   <li>挂起的另一头：框架说了 {@code PERMISSION_ASKING} 而上下文里却没有 state=ASKING 的调用时，
+ *       抛 {@code IllegalStateException}（卡片发不出去，落成 FAILED 比静默"成功但没卡片"好），
+ *       沙盒照常在 {@code finally} 里停。</li>
  * </ol>
  *
  * <p>模型全部是脚本化的假实现（经 Mockito 的 ModelCatalog/ModelFactory 组装进 ModelRouter），
@@ -353,6 +357,38 @@ class AgentReplyServiceTest {
         }
     }
 
+    /**
+     * 框架"说挂起了、却没说出挂的是哪个调用"那一份回复：{@code PERMISSION_ASKING} 配一条
+     * state 不是 ASKING 的 {@code ToolUseBlock}。
+     *
+     * <p>为什么只能造：真框架产不出这份形状——{@code ReActAgent.actingStream} 一 park 就把上下文里
+     * 那条 block 的 state 改成 ASKING，返回的正是那份带 ASKING 的消息。造它走模型侧那条公开口子
+     * {@code ChatResponse.metadata}：{@code ReasoningContext} 把响应的 metadata 原样并进最终那条
+     * assistant 消息（ReasoningContext.java:95-97、:179），而 {@code Msg.getGenerateReason()} 读的就是
+     * {@code Msg.METADATA_GENERATE_REASON}（Msg.java:636），于是 {@code reasoning()} 在 postReasoning
+     * 之前短路把它交回调用方（ReActAgent.java:2412-2420）。block 那份则由累加器重建、不带 state
+     * （ToolCallsAccumulator.java:133-139 → 构造里兜成 PENDING），正是"挂着却没有 ASKING 调用"。
+     */
+    private static final class AskingWithoutAskingCallModel implements Model {
+
+        @Override
+        public Flux<ChatResponse> stream(List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            Map<String, Object> args = Map.of("age", 26);
+            ContentBlock toolUse = ToolUseBlock.builder().id("call-orphan")
+                .name(AgentPermissions.PERSONA_TOOL)
+                .input(args).content(cn.hutool.json.JSONUtil.toJsonStr(args)).build();
+            return Flux.just(ChatResponse.builder().id("r-asking")
+                .content(List.of(toolUse))
+                .metadata(Map.of(Msg.METADATA_GENERATE_REASON, GenerateReason.PERMISSION_ASKING.name()))
+                .finishReason("tool_calls").build());
+        }
+
+        @Override
+        public String getModelName() {
+            return "asking-without-asking-call";
+        }
+    }
+
     @Test
     void 一轮任务里工具真被执行且正文写回会话() {
         stubHistory();
@@ -504,6 +540,32 @@ class AgentReplyServiceTest {
         // 门没放行：工具一次都没写过档案表（这条与上一条一起把"ASKING 之后直接执行"钉死）
         verify(agentMapper, never()).update(any(Agent.class), any());
         verify(lifecycle, never()).acquire(anyLong(), anyLong(), anyLong());
+    }
+
+    /**
+     * 挂起分支的另一头（Task 6 复核 Important 2）：框架承认挂起了，上下文里却没有一条 state=ASKING
+     * 的调用——卡片无从生成，用户永远等不到，落成 FAILED 比静默"成功但没卡片"好。
+     *
+     * <p>形状照 {@link #模型没产出正文时抛异常但沙盒照样停()}：抛的就是那句异常，且沙盒仍在
+     * {@code finally} 里以空串停（原话是"失败也停"，这一条是同一条契约的第二个观测点）。
+     * 这份回复只能由假模型造（理由见 {@link AskingWithoutAskingCallModel}），真框架那一侧
+     * 由 Task 11 的端到端负责。
+     */
+    @Test
+    void 框架说挂起却没给出ASKING调用时抛异常而沙盒照样停() {
+        stubHistory();
+        when(modelFactory.create(any())).thenReturn(new AskingWithoutAskingCallModel());
+        Sandbox sandbox = running();
+        when(lifecycle.currentFor(3L)).thenReturn(sandbox);
+
+        assertThatThrownBy(() -> service().run(task()))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("PERMISSION_ASKING 但上下文里没有 ASKING 调用");
+
+        // 认不出挂的是哪个调用，就没有卡片可发；挂起的一轮也不该写正文
+        verify(confirmService, never()).openCard(any(), any(), any());
+        verify(messageWriter, never()).append(any(), any(), any(), any(), any(), any());
+        verify(lifecycle).release(sandbox, "");
     }
 
     @Test
