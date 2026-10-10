@@ -35,7 +35,10 @@ public class AgentTask {
     /** Mongo 会话 id。 */
     private String conversationId;
 
-    /** 触发源：USER / TIMER / WEBHOOK。列名带 _type 是因为裸词 trigger 是 MySQL 关键字。 */
+    /**
+     * 触发源，取值见 {@link com.virtheart.palink.core.agent.TaskTrigger}（USER / TIMER / WEBHOOK / CONFIRM）。
+     * 列名带 _type 是因为裸词 trigger 是 MySQL 关键字。
+     */
     private String triggerType;
 
     /** 状态，见 {@code TaskStates}。 */
@@ -53,8 +56,15 @@ public class AgentTask {
     @JsonIgnore
     private Integer runningFlag;
 
-    /** 入队排序键，取触发消息的 seq。 */
+    /**
+     * 入队排序键，取触发消息的 seq（队列按它升序领取，所以它必须是会话内可比的数）。
+     * CONFIRM 任务取的是<b>那张卡片消息</b>的 seq，不是 {@link #pendingConfirmId}——解释在
+     * {@code TaskQueue#enqueueConfirm}。
+     */
     private Long seq;
+
+    /** CONFIRM 任务挂的那条未决授权 id；其余触发源为 null。 */
+    private Long pendingConfirmId;
 
     /** 失败原因摘要，空串表示没有失败。 */
     private String error;

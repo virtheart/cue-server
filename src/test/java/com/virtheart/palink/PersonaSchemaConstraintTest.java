@@ -2,6 +2,7 @@ package com.virtheart.palink;
 
 import com.virtheart.palink.core.agent.AgentPermissions;
 import com.virtheart.palink.core.agent.ConfirmService;
+import com.virtheart.palink.core.agent.TaskQueue;
 import com.virtheart.palink.core.model.MessageWriter;
 import com.virtheart.palink.entity.Agent;
 import com.virtheart.palink.entity.AgentTask;
@@ -201,7 +202,7 @@ class PersonaSchemaConstraintTest {
         agent.setUserId(USER_ID);
         agent.setName("schema-probe");
 
-        PendingConfirm row = new ConfirmService(pendingMapper, writer).openCard(task, agent,
+        PendingConfirm row = new ConfirmService(pendingMapper, writer, mock(TaskQueue.class)).openCard(task, agent,
             new ToolUseBlock("tc-opencard-" + System.nanoTime(), AgentPermissions.PERSONA_TOOL,
                 Map.of("age", 26)));
         insertedIds.add(row.getId());

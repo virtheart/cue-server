@@ -1,6 +1,7 @@
 package com.virtheart.palink.core.agent;
 
 import com.virtheart.palink.entity.AgentTask;
+import com.virtheart.palink.entity.PendingConfirm;
 import com.virtheart.palink.mapper.AgentTaskMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -26,9 +27,6 @@ public class TaskQueue {
     /** error 列宽 512，截到 500 留出余量（不追加省略标记，标记本身也要占长度）。 */
     private static final int ERROR_MAX = 500;
 
-    /** trigger_type 的默认取值：用户消息直接触发（另两个是 TIMER / WEBHOOK）。 */
-    private static final String TRIGGER_USER = "USER";
-
     private final AgentTaskMapper taskMapper;
 
     /**
@@ -45,12 +43,48 @@ public class TaskQueue {
         task.setAgentId(agentId);
         task.setUserId(userId);
         task.setConversationId(conversationId);
-        task.setTriggerType(TRIGGER_USER);
+        task.setTriggerType(TaskTrigger.USER);
         task.setStatus(TaskStates.QUEUED);
         task.setSeq(seq);
         task.setError("");
         taskMapper.insert(task);
         log.debug("任务入队 id={} agent={} seq={}", task.getId(), agentId, seq);
+        return task;
+    }
+
+    /**
+     * 入队一次"把挂起的调用跑完"。
+     *
+     * <p><b>seq 由调用方给，不取 {@code row.getId()}</b>：{@code seq} 就是排队键
+     * （{@code AgentTaskMapper.selectClaimableId} 取的是 seq 最小的那条 QUEUED），而
+     * {@code cue_pending_confirm.id} 是全库自增、消息 seq 是按会话自增，两个空间没有可比性。
+     * 拿 id 当 seq，恢复任务可能排到这条会话已有任务之后，而普通回合开始前会先按
+     * (userId, sessionId) 清一次会话状态槽（{@code AgentReplyService.run}）——清在前、恢复在后，
+     * 被挂起的 ASKING 态就被抹了，用户点的那次"同意"永远送不回去。
+     *
+     * <p>传进来的必须是<b>那张卡片消息自己的 seq</b>：恢复任务于是正好排在"卡片那一刻"，
+     * 卡片之后到的新消息排在它之后——这正是审批应有的顺序，而不是"排到队尾"。
+     *
+     * @param row 已改成 ALLOWED / DENIED 的那条
+     * @param seq 那张卡片消息的 seq，作排队键
+     * @return 落库的任务行
+     */
+    public AgentTask enqueueConfirm(PendingConfirm row, long seq) {
+        AgentTask task = new AgentTask();
+        task.setAgentId(row.getAgentId());
+        task.setUserId(row.getUserId());
+        task.setConversationId(row.getConversationId());
+        task.setTriggerType(TaskTrigger.CONFIRM);
+        task.setStatus(TaskStates.QUEUED);
+        task.setSeq(seq);
+        task.setPendingConfirmId(row.getId());
+        // error 与 enqueue 同样给空串而不是留 null：那列 NOT NULL，而 MyBatis-Plus 把 null 字段
+        // 整个从 INSERT 里省掉，等于给默认值下注。start/end/create/update 都交给库的默认值，
+        // 两边各设什么必须和 enqueue 一致，否则 CONFIRM 行的形状就和 USER 行不一样。
+        task.setError("");
+        taskMapper.insert(task);
+        log.debug("恢复任务入队 id={} agent={} pending={} seq={}",
+            task.getId(), row.getAgentId(), row.getId(), seq);
         return task;
     }
 

@@ -162,11 +162,14 @@ class ConfirmCardTest {
     }
 
     /**
-     * 标题按"这份调用里有没有被提议的 persona 键"判，不按第一个键判。
+     * 标题按<b>工具名</b>判（等不等于 {@code AgentPermissions.PERSONA_TOOL}），
+     * 既不按第一个键判，也不按"fields 有没有内容"判。
      *
-     * <p>真实的提议总是带着 {@code expect_*} 那几个复核值（{@code PersonaTools} 要求它们），而
-     * {@code expect_persona} 在 input 的哈希序里正好排在 {@code persona} 前面——拿第一个键定标题，
+     * <p>不按第一个键：真实的提议总是带着 {@code expect_*} 那几个复核值（{@code PersonaTools} 要求它们），
+     * 而 {@code expect_persona} 在 input 的哈希序里正好排在 {@code persona} 前面——跟着遍历顺序走，
      * 同一份内容就会在"想更新自己的设定"和"想执行一个操作"之间来回跳。
+     * 不按 fields：四个提议值全是 null 时 fields 是空的，而 {@code toolName} 明明写着 persona 工具，
+     * 那时说"想执行一个操作"就是卡片在说谎（见下面那条退化形状的用例）。
      */
     @Test
     void 带着expect_复核值的提议标题仍说改设定() {
@@ -228,7 +231,7 @@ class ConfirmCardTest {
         }).when(mapper).insert(any(PendingConfirm.class));
         LocalDateTime before = LocalDateTime.now();
 
-        PendingConfirm row = new ConfirmService(mapper, writer)
+        PendingConfirm row = new ConfirmService(mapper, writer, mock(TaskQueue.class))
             .openCard(task(), agent(), new ToolUseBlock("call-9", AgentPermissions.PERSONA_TOOL,
                 Map.of("age", 26)));
         LocalDateTime after = LocalDateTime.now();
@@ -270,7 +273,7 @@ class ConfirmCardTest {
         MessageWriter writer = mock(MessageWriter.class);
         when(mapper.insert(any(PendingConfirm.class))).thenThrow(new IllegalStateException("写不进去"));
 
-        assertThatThrownBy(() -> new ConfirmService(mapper, writer).openCard(task(), agent(),
+        assertThatThrownBy(() -> new ConfirmService(mapper, writer, mock(TaskQueue.class)).openCard(task(), agent(),
             new ToolUseBlock("call-10", AgentPermissions.PERSONA_TOOL, Map.of("age", 26))))
             .isInstanceOf(IllegalStateException.class);
 

@@ -47,7 +47,10 @@ public class PendingConfirm {
 
     /**
      * 那条卡片消息的 Mongo id；<b>空串 = 卡片消息还没落成</b>（{@code ConfirmService#openCard}
-     * 先以空串插账本，消息落完再回填真 id，Task 10 的回收器收的就是一直停在空串的那些）。
+     * 先以空串插账本，消息落完再回填真 id；回填那一步自己失败时同样停在空串，而那次会话里是真有一张卡的）。
+     * 停在空串的行点不动——{@code ConfirmService#decide} 把它按"确认请求不存在"退回。
+     * 它和"卡片落成但没人点"的行一样，由 Task 10 的回收器按 {@code expires_at} 作废：
+     * 回收器收的是<b>所有过期且仍 PENDING</b> 的行，不是只收空串的那些，别把触发条件建在空串上。
      * 这一列 NOT NULL 且没有默认值：账本行必须说得出它指向哪张卡片，所以"还没有"写成空串而不是 null
      * ——null 会被 MyBatis-Plus 整个从 INSERT 里省掉，真库上当场报错。
      */

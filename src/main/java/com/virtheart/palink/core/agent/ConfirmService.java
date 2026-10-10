@@ -1,8 +1,11 @@
 package com.virtheart.palink.core.agent;
 
+import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.virtheart.palink.core.exception.BizException;
 import com.virtheart.palink.core.model.MessageWriter;
 import com.virtheart.palink.entity.Agent;
 import com.virtheart.palink.entity.AgentTask;
@@ -10,13 +13,17 @@ import com.virtheart.palink.entity.PendingConfirm;
 import com.virtheart.palink.mapper.PendingConfirmMapper;
 import io.agentscope.core.message.ToolUseBlock;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.bson.Document;
+import org.bson.types.ObjectId;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+
+import static com.mongodb.client.model.Filters.eq;
 
 /**
  * 授权请求的账本与卡片。
@@ -28,6 +35,7 @@ import java.util.Map;
  * {@code <自我设定>} 是本轮开始前拼的（{@code AgentReplyService} 每任务只拼一次），而一次任务里
  * 连着提两次改动时工具视图已经前进。旧值因此只从这一行的档案取，且只取被提议的那几项。
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class ConfirmService {
@@ -44,6 +52,9 @@ public class ConfirmService {
     private final PendingConfirmMapper pendingMapper;
 
     private final MessageWriter messageWriter;
+
+    /** 表态生效后要入的就是恢复任务（Task 9 把它领走跑第二次 call）。 */
+    private final TaskQueue taskQueue;
 
     /**
      * 卡片消息的 content。
@@ -90,10 +101,12 @@ public class ConfirmService {
      * <p>顺序是"先插账本、再发消息、最后回填 messageId"：反过来一旦账本插入失败，会话里就留下
      * 一张点了没反应的卡片——那比少一张卡更糟。
      *
-     * <p>另一个方向也要知道：插入成功而 {@code append} 抛（Mongo 挂了）时，账本里留下一条
-     * {@code message_id} 仍是空串的 PENDING 行——没有卡片指着它，Task 8 点不动它，
-     * 最终由 Task 10 的回收器按 {@code expires_at} 作废。这里不加 try/catch、不做补偿、不回滚：
-     * 那一行是"没落成卡片的挂起"，作废路径本来就是为它存在的，多删一次反而要把它抹掉。
+     * <p>另外两个方向也要知道，它们都留下一条 {@code message_id} 仍是空串的 PENDING 行：
+     * {@code append} 抛（Mongo 挂了）时压根没有卡片指着它；{@code append} 成功而回填用的
+     * {@code updateById} 抛时，会话里<b>确实有一张卡</b>，但账本说不出它指向哪一条，端上点它
+     * 会被 {@link #decide} 按"确认请求不存在"退回。这里不加 try/catch、不做补偿、不回滚：
+     * 两种行的状态都是 PENDING，最终由 Task 10 的回收器按 {@code expires_at} 作废——作废路径
+     * 本来就是为它们存在的，多删一次反而要把它们抹掉。
      *
      * @param task  当前任务（提供 conversationId / agentId / userId）
      * @param agent 当前档案，且必须是<b>已反映本轮已生效的 persona 写入</b>的那一行：恢复回合
@@ -127,6 +140,94 @@ public class ConfirmService {
         row.setMessageId(doc.getObjectId("_id").toHexString());
         pendingMapper.updateById(row);
         return row;
+    }
+
+    /**
+     * 用户表态。
+     *
+     * <p>时序是<b>"读卡片 → 认领 → 入队 → 改卡"</b>，每一处先后都在防一件具体的事：
+     * <ul>
+     *   <li><b>先读卡片</b>：排队键要取自那张卡片消息（{@code TaskQueue#enqueueConfirm} 的解释），
+     *       而认领之后就没有"不改任何东西就能退回"的机会了。读不回来就整条拒绝、一个字都不改。</li>
+     *   <li><b>认领带 {@code status='PENDING'} 前置条件</b>：返回 0 说明这条已经被处理过（连点两次、
+     *       或回收器抢先），此时一个字都不许再动——重复入队等于让同一个提议再跑一次模型。</li>
+     *   <li><b>入队排在改卡之前</b>：入队花的是真钱（模型再跑一轮），改卡只是显示。反过来把改卡放在
+     *       前面，一次 Mongo 抖动就会让"用户已经点了同意"静默丢掉——账本已是终态而恢复永不发生，
+     *       那种半状态没人会去查。现在这个顺序里改卡失败留下的是<b>一张停在"待确认"的卡片</b>：
+     *       用户再点一次，认领返回 0，日志里多一行，不会重复执行。两个方向都有兜法，
+     *       只有这个顺序不会把表态吞掉。</li>
+     * </ul>
+     *
+     * <p>改卡那一步<b>不加 try/catch</b>：异常从这里传出去就是这次请求失败，端上会看见；
+     * 在这里吞掉才是把同一件事藏第二次。
+     *
+     * @param userId     点的人，必须等于这条记录的归属人
+     * @param toolCallId 框架的 {@code ToolUseBlock.id}
+     * @param confirmed  true 同意，false 拒绝
+     * @throws BizException 这条记录不存在、不属于这个人，或它指的那张卡片读不回来（三种都按"不存在"说，
+     *                      哪一种都不外泄别人的账上有没有这个 id）
+     */
+    public void decide(Long userId, String toolCallId, boolean confirmed) {
+        PendingConfirm row = pendingMapper.selectOne(Wrappers.<PendingConfirm>lambdaQuery()
+            .eq(PendingConfirm::getToolCallId, toolCallId)
+            .eq(PendingConfirm::getUserId, userId));
+        Document card = row == null ? null : readCard(row);
+        if (card == null) {
+            // 两种"没有这张卡"合并处理：
+            //   1) 没这条，或者它属于别人——不区分"没这条"和"不是你的"，后者等于告诉调用方这个 id
+            //      存在于别人的账上；
+            //   2) 账本有行而卡片读不回来，即 openCard 那两种残留（message_id 停在空串 / 消息已不在会话里）。
+            // 第 2 种不许为它现编一个排序键：端上没有卡可点，而它也没有消息 seq 可用于排队，
+            // 留着的意义就是让 Task 10 的回收器按 expires_at 作废它。
+            throw BizException.notFound("确认请求不存在");
+        }
+        String to = confirmed ? ConfirmStates.ALLOWED : ConfirmStates.DENIED;
+        if (pendingMapper.toTerminal(row.getId(), to, LocalDateTime.now()) == 0) {
+            log.info("确认请求 {} 已是终态，忽略这次表态", toolCallId);
+            return;
+        }
+        taskQueue.enqueueConfirm(row, card.getLong("seq"));
+        messageWriter.updateAndPublish(row.getConversationId(), row.getMessageId(), withStatus(card, to));
+    }
+
+    /**
+     * 把卡片那条消息原样读回来：既要确认它真的在，也要它带的 {@code seq} 与 {@code content}。
+     *
+     * <p>{@link ObjectId#isValid(String)} 一步都不能省：空串是 {@code openCard} 没落成卡片时留下的形状
+     * （{@code append} 抛，或回填用的 {@code updateById} 抛，两种都停在空串），而 {@code new ObjectId("")}
+     * 当场抛的是 {@code IllegalArgumentException}，那句文案说不清是什么不见了——调用方需要的是
+     * "这条确认请求没有卡"，不是一个十六进制解析错误。
+     * （Task 7 给 {@code MessageWriter#updateAndPublish} 补的是同一条纪律。）
+     *
+     * @param row 账本行
+     * @return 消息文档；{@code message_id} 是空串/非法 id，或那条消息已经不在会话里时返回 null
+     */
+    private Document readCard(PendingConfirm row) {
+        String messageId = row.getMessageId();
+        if (!ObjectId.isValid(messageId)) {
+            return null;
+        }
+        return messageWriter.messages().find(eq("_id", new ObjectId(messageId))).first();
+    }
+
+    /**
+     * 卡片换状态：拿 {@link #readCard} 读回来的那份 content，只改 status，fields 原样留着。
+     *
+     * <p>不重新生成 fields：旧值那份快照就是用户点头时看到的东西，事后按新档案重算会变成另一张卡，
+     * 而"我确认的是不是这张"这件事就再也没法回答了。
+     *
+     * <p>content 用 {@code nullToEmpty} 而不是直接递进去：{@code JSONUtil.parseObj(null)} 不报错而是
+     * 返回一个<b>空对象</b>，那等于把整张卡抹成只剩 {@code {"status":"..."}}；换成空串，parseObj 当场抛
+     * JSONException，失败看得见。真实卡片的 content 由 {@link #openCard} 写成，不会是 null——
+     * 这里防的是"已经是 null 了还默默写回去"那种更坏的结果，不是给这条路径加兜底。
+     *
+     * @param card   {@link #readCard} 读回来的那张卡片消息
+     * @param status 目标状态，见 {@link ConfirmStates}
+     * @return 改过的 content（整份替换给 {@code MessageWriter#updateAndPublish}）
+     */
+    private static String withStatus(Document card, String status) {
+        String content = StrUtil.nullToEmpty(card.getString("content"));
+        return JSONUtil.parseObj(content).set("status", status).toString();
     }
 
     /**
