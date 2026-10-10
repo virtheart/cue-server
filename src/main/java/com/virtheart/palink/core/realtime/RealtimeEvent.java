@@ -72,4 +72,29 @@ public record RealtimeEvent(String type, Map<String, Object> data) {
         data.put("lastMessageAt", lastMessageAt);
         return new RealtimeEvent("message.created", data);
     }
+
+    /**
+     * 一条已存在的消息内容变了（②的授权卡：PENDING → ALLOWED / DENIED / EXPIRED）。
+     *
+     * <p>带整份新 {@code content}，端上按 {@code messageId} 整体替换，不做字段合并。
+     *
+     * @param conversationId 会话 id
+     * @param messageId      被改那条消息的 id
+     * @param seq            那条消息的 seq（端上判断要不要重取整页用）
+     * @param type           消息类型，与创建时同一个值
+     * @param content        改完之后的 content
+     * @param updatedAt      epoch 毫秒
+     * @return 事件
+     */
+    public static RealtimeEvent messageUpdated(String conversationId, String messageId, long seq,
+                                               String type, String content, long updatedAt) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("conversationId", conversationId);
+        data.put("messageId", messageId);
+        data.put("seq", seq);
+        data.put("type", type);
+        data.put("content", content);
+        data.put("updatedAt", updatedAt);
+        return new RealtimeEvent("message.updated", data);
+    }
 }

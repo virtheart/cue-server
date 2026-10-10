@@ -5,11 +5,13 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.classic.spi.ThrowableProxy;
 import ch.qos.logback.core.read.ListAppender;
+import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
 import com.mongodb.client.model.ReturnDocument;
 import com.virtheart.palink.core.realtime.RealtimeEvent;
 import com.virtheart.palink.core.realtime.RealtimePublisher;
+import org.bson.BsonDocument;
 import org.bson.BsonValue;
 import org.bson.Document;
 import org.bson.conversions.Bson;
@@ -25,10 +27,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.mongodb.client.model.Filters.eq;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -37,14 +43,27 @@ import static org.mockito.Mockito.when;
  * ① 正常路径——落库成功 ⇒ 恰一条 {@code message.created}，字段取自会话文档与那一份 digest；
  * ② 推送口抛异常——返回值、落库、调用方都不受任何影响。
  *
+ * <p>{@code updateAndPublish}（Task 7：改一条已存在的消息）的四条：
+ * ① 改的就是按 {@code _id} 定位的那一条，并推恰一条 {@code message.updated}，
+ *    {@code seq}/{@code type} 取自 findOneAndUpdate 的 AFTER 文档；
+ * ② 会话集合<b>一个写方法都不许碰到</b>——会话行只被读一次（取 userId），
+ *    顺手 $inc 一个 nextSeq 等于给会话插入一条并不存在的消息；
+ * ③ 消息不存在 ⇒ 抛；④ 会话不存在 ⇒ 也抛，而且<b>抛在改消息之前</b>：
+ *    卡已改而没人被叫醒是最难查的半状态，这条路径宁可什么都不改。
+ *
  * <p>替身口径：手动构造 {@code MessageWriter}（mongoClient=null）并以匿名子类覆写
  * {@code conversations()/messages()} 两个公开访问口——本仓没有可用的 Mongo 测试面，
  * 不为此新起第二套（真链路由 T4 门控真跑覆盖）；{@code resolveDatabaseName} 是
  * {@code @PostConstruct}，手造实例永不走它，也就永不碰 URI 与任何外部资源。
+ *
+ * <p>断言一律落在<b>生产代码真造出来的东西</b>上：返回的文档、{@link RecordingPublisher} 收到的事件、
+ * 交给集合的那份 Bson——不是落在"桩被交代返回了什么"上。"改完之后库里那条真的变了""会话文档一个字段
+ * 都没动"这两件事替身验不了，归 {@code RealtimeLiveTest} 的真 Mongo 门控用例。
  */
 class MessageWriterRealtimeTest {
 
     private static final String CONVERSATION_ID = "66f0c0ffee66f0c0ffee0011";
+    private static final String MESSAGE_ID = "66f0c0ffee66f0c0ffee0022";
     private static final long USER_ID = 7L;
     private static final long AGENT_ID = 11L;
 
@@ -165,6 +184,112 @@ class MessageWriterRealtimeTest {
             });
     }
 
+    @Test
+    void updateAndPublish改的就是那一条并且推一条message_updated() {
+        String content = "{\"status\":\"ALLOWED\"}";
+        // 事件的 seq/type 只能来自 findOneAndUpdate 的 AFTER 文档，所以两份替身分开桩：
+        // 会话的读给出归属（userId），消息的写给出改完之后那一份
+        stubConversationRead(new Document("userId", USER_ID));
+        Document afterImage = new Document("_id", new ObjectId(MESSAGE_ID))
+            .append("seq", 8L)
+            .append("type", "AUTHORIZATION")
+            .append("content", content);
+        stubMessageAfterImage(afterImage);
+
+        long before = System.currentTimeMillis();
+        Document updated = writerWith(publisher).updateAndPublish(CONVERSATION_ID, MESSAGE_ID, content);
+        long after = System.currentTimeMillis();
+
+        assertThat(updated).as("返回的就是那条消息的 post-image：Task 8 要从它身上取 seq 与 type，还要按 id 排队入队")
+            .isSameAs(afterImage);
+
+        assertThat(publisher.events).as("改一条 = 一条 message.updated，不多不少").hasSize(1);
+        assertThat(publisher.userId).as("事件推给会话行的 userId：这条路径不写会话行，userId 只能读出来")
+            .isEqualTo(USER_ID);
+        RealtimeEvent event = publisher.events.get(0);
+        assertThat(event.type()).isEqualTo("message.updated");
+        Map<String, Object> data = event.data();
+        assertThat(data.get("conversationId")).isEqualTo(CONVERSATION_ID);
+        assertThat(data.get("messageId")).as("端上按它整体替换那一张卡").isEqualTo(MESSAGE_ID);
+        assertThat(data.get("seq")).as("seq 取自 post-image（端上据此判断要不要重取整页）").isEqualTo(8L);
+        assertThat(data.get("type")).as("类型与创建时同一个值").isEqualTo("AUTHORIZATION");
+        assertThat(data.get("content")).as("整份新 content，不是字段补丁").isEqualTo(content);
+        assertThat(((Number) data.get("updatedAt")).longValue())
+            .as("epoch 毫秒：落在调用前后之间（不是秒、不是格式化时间）")
+            .isBetween(before, after);
+
+        ArgumentCaptor<Bson> filter = ArgumentCaptor.forClass(Bson.class);
+        verify(messages).findOneAndUpdate(filter.capture(), any(Bson.class), any(FindOneAndUpdateOptions.class));
+        assertThat(filter.getValue().toBsonDocument())
+            .as("定位的就是 _id 那一条：换成按 conversationId 筛，等于把整个会话的消息一起改")
+            .isEqualTo(eq("_id", new ObjectId(MESSAGE_ID)).toBsonDocument());
+    }
+
+    @Test
+    void 改消息不碰会话行的取号与摘要() {
+        String content = "{\"s\":1}";
+        stubConversationRead(new Document("userId", USER_ID));
+        stubMessageAfterImage(new Document("_id", new ObjectId(MESSAGE_ID))
+            .append("seq", 8L).append("type", "AUTHORIZATION").append("content", content));
+
+        writerWith(publisher).updateAndPublish(CONVERSATION_ID, MESSAGE_ID, content);
+
+        // 会话集合被读恰好一次（取 userId），除此之外一个写方法都不许碰到。
+        // 这一次读是设计如此、不是漏优化：append 的 userId 是从它自己那次 findOneAndUpdate 的
+        // post-image 顺手拿的，而这里根本不写会话行，所以只能自己读——别为此去改 append，
+        // 也别给消息文档加 userId 字段（那是别的任务的树）。
+        verify(conversations, times(1)).find(any(Bson.class));
+        verify(conversations, never()).findOneAndUpdate(any(Bson.class), any(Bson.class),
+            any(FindOneAndUpdateOptions.class));
+        verify(conversations, never()).updateOne(any(Bson.class), any(Bson.class));
+        verify(conversations, never()).updateMany(any(Bson.class), any(Bson.class));
+        verify(conversations, never()).replaceOne(any(Bson.class), any(Document.class));
+
+        ArgumentCaptor<Bson> update = ArgumentCaptor.forClass(Bson.class);
+        ArgumentCaptor<FindOneAndUpdateOptions> options = ArgumentCaptor.forClass(FindOneAndUpdateOptions.class);
+        verify(messages).findOneAndUpdate(any(Bson.class), update.capture(), options.capture());
+        BsonDocument rendered = update.getValue().toBsonDocument();
+        assertThat(rendered.keySet())
+            .as("只有 $set：往这条路径上加 inc(nextSeq,1) 等于给会话插入一条并不存在的消息")
+            .containsExactly("$set");
+        assertThat(rendered.getDocument("$set").keySet())
+            .as("改的两样都是消息自己的字段")
+            .containsExactlyInAnyOrder("content", "updateTime");
+        assertThat(options.getValue().getReturnDocument())
+            .as("必须是 AFTER：事件的 seq/type 与交回给 Task 8 的返回文档全指着改完之后那一份")
+            .isEqualTo(ReturnDocument.AFTER);
+    }
+
+    @Test
+    void 消息不存在时抛而不推事件() {
+        stubConversationRead(new Document("userId", USER_ID));   // 会话在，才轮到问消息在不在
+        stubMessageAfterImage(null);                             // findOneAndUpdate 匹配不到就是返回 null
+
+        assertThatThrownBy(() -> writerWith(publisher).updateAndPublish(CONVERSATION_ID, MESSAGE_ID, "{}"))
+            .as("账本指向的消息已经不在了：要的是一条说清少了什么的错，不是安静地推一条空事件")
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("消息不存在")
+            .hasMessageContaining(MESSAGE_ID);
+
+        assertThat(publisher.events).as("没改成就没有事件可推").isEmpty();
+    }
+
+    @Test
+    void 会话不存在时先抛而消息一个字都没改() {
+        stubConversationRead(null);
+
+        assertThatThrownBy(() -> writerWith(publisher).updateAndPublish(CONVERSATION_ID, MESSAGE_ID,
+            "{\"status\":\"ALLOWED\"}"))
+            .as("照 append 的同样纪律：会话不见了就抛，不静默不发事件——卡已改而没人被叫醒是最难查的那种错")
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("会话不存在")
+            .hasMessageContaining(CONVERSATION_ID);
+
+        assertThat(publisher.events).as("抛了就没有事件可推").isEmpty();
+        verify(messages, never()).findOneAndUpdate(any(Bson.class), any(Bson.class),
+            any(FindOneAndUpdateOptions.class));
+    }
+
     private MessageWriter writerWith(RealtimePublisher realtimePublisher) {
         return new MessageWriter(null, realtimePublisher) {
             @Override
@@ -187,6 +312,23 @@ class MessageWriterRealtimeTest {
             .append("nextSeq", nextSeq);
         when(conversations.findOneAndUpdate(any(Bson.class), any(Bson.class), any(FindOneAndUpdateOptions.class)))
             .thenReturn(postImage);
+    }
+
+    /** 消息的 AFTER 文档（findOneAndUpdate 带 ReturnDocument.AFTER 的返回）；传 null 就是"消息不存在"。 */
+    private void stubMessageAfterImage(Document afterImage) {
+        when(messages.findOneAndUpdate(any(Bson.class), any(Bson.class), any(FindOneAndUpdateOptions.class)))
+            .thenReturn(afterImage);
+    }
+
+    /**
+     * 会话行的<b>读</b>路径：{@code updateAndPublish} 不写会话行，userId 只能自己 find 一次取；
+     * 传 null 就是"会话不存在"（真实驱动在匹配不到时 {@code first()} 返回 null，不是抛）。
+     */
+    private void stubConversationRead(Document conversation) {
+        @SuppressWarnings("unchecked")
+        FindIterable<Document> found = mock(FindIterable.class);
+        when(found.first()).thenReturn(conversation);
+        when(conversations.find(any(Bson.class))).thenReturn(found);
     }
 
     /** 渲染组合更新再取 $set.lastDigest：底层是 BsonString 还是 String 不当作契约，两种形状都认。 */

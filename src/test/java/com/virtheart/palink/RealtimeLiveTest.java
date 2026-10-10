@@ -4,9 +4,13 @@ import cn.dev33.satoken.context.mock.SaTokenContextMockUtil;
 import cn.dev33.satoken.stp.StpUtil;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
+import com.virtheart.palink.core.model.MessageWriter;
 import com.virtheart.palink.core.realtime.RealtimeEvent;
 import com.virtheart.palink.core.realtime.RealtimePublisher;
 import com.virtheart.palink.core.realtime.TokenResolver;
+import org.bson.Document;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -23,6 +27,7 @@ import org.springframework.web.socket.handler.TextWebSocketHandler;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -31,6 +36,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import static com.mongodb.client.model.Filters.eq;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -49,7 +55,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 不带 {@code -Dpalink.realtime.live=true} 时整类跳过（{@link EnabledIfSystemProperty}）：
  * 裸 {@code mvn test} 里它是 SKIPPED，一行业务数据都不碰。
  *
- * <p><b>它证明什么</b>（替身单测证明不了的四件事）：
+ * <p><b>第二条用例（Task 7）比第一条多要一样东西</b>：真 Mongo 可达（{@code spring.mongodb.uri} 就是
+ * {@code .env} 那个库）。它只种<b>属于自己的一行会话</b>（{@code _id} 现取随机 ObjectId，撞不上任何真实会话）
+ * 和它名下的一张卡片，跑完按那个 id 删净（{@code @AfterEach}，断言失败也照删）——这是本类唯一会写库的一条。
+ *
+ * <p><b>它证明什么</b>（替身单测证明不了的五件事）：
  * <ol>
  *   <li>没 {@code Authorization} 头的握手被<b>真容器</b>拒成 401——拦截器 → servlet 容器 → 真 WS 客户端异常，
  *       整条真路径；"连上了但收不到消息"是另一种形状，判据见下；</li>
@@ -58,6 +68,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  *       信封 {@code v/type/data} 里的 conversationId 与 seq 与发出的一字不差；</li>
  *   <li>连上后发 {@code {"v":1,"type":"ping"}} 能在真 WS 传输上换回 pong——handler 的 ping 判定
  *       （"负载里包含 "ping" 记号"，不是整串相等）此前没有测试，这条把信封形状的 ping 钉在真链路上。</li>
+ *   <li>Task 7 的 {@link MessageWriter#updateAndPublish} 在<b>真库</b>上改的就是那一条：按 id 读回来的
+ *       content 是新那一份，而会话文档改前改后<b>整体相等</b>（取号 {@code nextSeq}、{@code lastDigest}、
+ *       {@code lastMessageAt}、{@code updateTime} 一个都没动）。这两件事 mock 层证明不了——那里只看得见
+ *       生产代码交给集合的那份 Bson，看不见 Mongo 真的按它改了什么。</li>
  * </ol>
  *
  * <p><b>为什么"连不上"要判在 future 的异常上</b>：{@code StandardWebSocketClient} 把
@@ -68,9 +82,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 光看"连不上"不够，还要把服务端那把 401 从异常链里认出来：connection refused 之类的"连不上"
  * 同样进不了这个分支，但它证明不了握手鉴权生效。
  *
- * <p><b>它不做什么</b>：<b>不写任何业务行</b>——事件由 {@code publisher.publish} 直发，
+ * <p><b>它不做什么</b>：第一条用例<b>不写任何业务行</b>——事件由 {@code publisher.publish} 直发，
  * 不走 {@code MessageWriter.append}（"写完即发"由 {@code MessageWriterRealtimeTest} 单测钉住，
- * 真库里的 append 由他的手动验收覆盖）。唯一的写入是 Sa-Token 在 Redis 里的 token 记录——铸 token 就是为了它。
+ * 真库里的 append 与 updateAndPublish 由本类第二条用例真跑一遍）。它唯一的写入是 Sa-Token 在 Redis 里的
+ * token 记录——铸 token 就是为了它。
  * 用户 id 不猜：{@code -Dpalink.test.user-id} 缺了/非数字都当场红（原因见跑法——默认读"库里第一行"等于把
  * 他正在登录的那个账号列为头号候选来顶下线）。
  *
@@ -100,6 +115,12 @@ class RealtimeLiveTest {
     private static final long SEQ = 42L;
     private static final long AGENT_ID = 9_001L;
 
+    /**
+     * 第二条用例种的会话归在这个用户名下：一个不存在的号——事件照样走完 {@code publishQuietly}
+     * （Hub 里没有这条连接就是 no-op），但又不会把 {@code message.updated} 推给他正在用的账号。
+     */
+    private static final long SEED_USER_ID = 9_001_001L;
+
     @LocalServerPort
     private int port;
 
@@ -108,6 +129,12 @@ class RealtimeLiveTest {
 
     @Autowired
     private TokenResolver tokenResolver;
+
+    @Autowired
+    private MessageWriter messageWriter;
+
+    /** 第二条用例种的会话 id；{@code @AfterEach} 只按它删，删不到就是给下一遍留残行。 */
+    private ObjectId seededConversationId;
 
     @Test
     void 没token连不上而带token连上后能收到事件与pong() throws Exception {
@@ -215,6 +242,75 @@ class RealtimeLiveTest {
         finally {
             session.close(CloseStatus.NORMAL);
         }
+    }
+
+    /**
+     * Task 7 的写路径在<b>真 Mongo</b>上过一遍：改完之后库里那一条的 content 真的换成了新那份，
+     * 而会话文档<b>改前改后整体相等</b>——取号、摘要、最近一条的时间、updateTime 一个都不许动。
+     *
+     * <p>为什么必须在这里跑：{@code MessageWriterRealtimeTest} 那四条钉的是"生产代码交给集合的 Bson
+     * 长什么样、推了什么样的事件"，Mongo 真的按那份 Bson 改了什么、有没有顺手碰坏会话行，替身看不见。
+     *
+     * <p>种属只属于本用例的一行会话（{@code _id} 现取随机 ObjectId，撞不上任何真实会话），
+     * 名下只有一张卡；{@code @AfterEach} 按那个 id 删净，真实用户的会话列表看不见它们。
+     */
+    @Test
+    void 真库里改一条消息只改那一条而会话行一个字段都没动() {
+        ObjectId conversationId = new ObjectId();
+        seededConversationId = conversationId;
+        // 会话行按生产形状种（append 会改这五样，所以基线取在 append 之后、updateAndPublish 之前）
+        Date seededAt = new Date(1_700_000_000_000L);
+        messageWriter.conversations().insertOne(new Document("_id", conversationId)
+            .append("userId", SEED_USER_ID)
+            .append("agentId", AGENT_ID)
+            .append("nextSeq", 1L)
+            .append("lastType", "TEXT")
+            .append("lastDigest", "列表上原来那一句")
+            .append("lastMessageAt", seededAt)
+            .append("createTime", seededAt)
+            .append("updateTime", seededAt));
+
+        Document card = messageWriter.append(conversationId.toHexString(), "AGENT", AGENT_ID,
+            "AUTHORIZATION", "{\"status\":\"PENDING\"}", "FINAL");
+        String messageId = card.getObjectId("_id").toHexString();
+        Document conversationBefore = readSeededConversation(conversationId);
+
+        messageWriter.updateAndPublish(conversationId.toHexString(), messageId, "{\"status\":\"ALLOWED\"}");
+
+        Document messageAfter = messageWriter.messages().find(eq("_id", card.getObjectId("_id"))).first();
+        assertThat(messageAfter).as("按 id 读不回来，下面两句就都是空话").isNotNull();
+        assertThat(messageAfter.getString("content"))
+            .as("真库里那一条的 content 真的换成了新那份：卡从待确认变成已同意，端上重进这一页也得是这个值")
+            .isEqualTo("{\"status\":\"ALLOWED\"}");
+        assertThat(messageAfter.getLong("seq"))
+            .as("改内容不重新取号：还是 append 当时给它的那个号")
+            .isEqualTo(card.getLong("seq"));
+
+        assertThat(readSeededConversation(conversationId))
+            .as("会话文档改前改后整体相等：nextSeq 取号、lastDigest、lastMessageAt、updateTime 一个都不许动——"
+                + "给会话插一条并不存在的消息，列表页就会多出一个看不见的号与一句空摘要")
+            .isEqualTo(conversationBefore);
+    }
+
+    /** 种的会话行按 id 读回；读不到就当场红，别让后面的"整体相等"对着 null 比。 */
+    private Document readSeededConversation(ObjectId conversationId) {
+        Document conversation = messageWriter.conversations().find(eq("_id", conversationId)).first();
+        assertThat(conversation).as("种的会话行读不回来（库名/集合名对不上？）").isNotNull();
+        return conversation;
+    }
+
+    /**
+     * 删净本用例种的两行：先删消息再删会话——留着名下有消息的会话行，等于给会话列表留一条点进去
+     * 有内容的死会话。断言失败也照跑，所以放在 {@code @AfterEach} 而不是测试体的 finally 里。
+     */
+    @AfterEach
+    void deleteSeededRows() {
+        if (seededConversationId == null) {
+            return;
+        }
+        messageWriter.messages().deleteMany(eq("conversationId", seededConversationId));
+        messageWriter.conversations().deleteOne(eq("_id", seededConversationId));
+        seededConversationId = null;
     }
 
     /**

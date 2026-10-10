@@ -30,8 +30,9 @@ import static com.mongodb.client.model.Updates.set;
  * <p>用户发的和 Agent 回的走同一条路——"谁发的"只是参数。之前只有用户能写，
  * 等接 Agent 回复时再复制一遍取号逻辑，就会出现两套顺序口径。
  *
- * <p>{@code append} 是实时事件的唯一发布点（spec §3.3）：所有消息（含将来②的工具/授权消息）
- * 都从这里流过去——事件跟着落库一起发生，不需要在各个调用方各接一遍。
+ * <p>发布点只在这个类里（spec §3.3）：新消息由 {@code append} 发 {@code message.created}，
+ * 改一条已存在的消息由 {@code updateAndPublish} 发 {@code message.updated}——事件跟着写库一起发生，
+ * 不需要在各个调用方各接一遍。
  *
  * <p>库名从 {@code spring.mongodb.uri} 的路径段推导（.../cue），不在配置里落第二份。
  */
@@ -51,7 +52,7 @@ public class MessageWriter {
 
     private final MongoClient mongoClient;
 
-    /** 发布口只挂在 append 这一处（spec §3.3）：用户发送、Agent 回复、将来②的工具消息都从这里流过去。 */
+    /** 发布口只有这一处注入点（spec §3.3）：{@code append} 与 {@code updateAndPublish} 各自写完即推，调用方接不到。 */
     private final RealtimePublisher realtimePublisher;
 
     @Value("${spring.mongodb.uri}")
@@ -127,6 +128,49 @@ public class MessageWriter {
             conversationId, seq, conversation.getLong("agentId"),
             senderType, type, digest, System.currentTimeMillis()));
         return doc;
+    }
+
+    /**
+     * 改一条已存在的消息并推 {@code message.updated}。
+     *
+     * <p>与会话行**无关**：摘要对非 TEXT 恒为空串（见 {@link #digest}），卡片从"待确认"变成
+     * "已同意"不改列表那一行一个字，所以这里一行都不碰 {@code cue_conversation}——
+     * 顺手 $inc 一个 nextSeq，等于给会话插入一条并不存在的消息。
+     *
+     * <p>content 整份替换、事件也整份带：卡片的 content 每次都由
+     * {@code ConfirmService.cardContent(agent, block, status)} 重新生成一份，"改了哪几个字段"
+     * 这个问题在这里没有答案可给——端上按 {@code messageId} 整体换掉那一条就对了。
+     *
+     * <p>顺序是<b>先读会话（读不到就抛）→ 再改消息（改不到也抛）→ 最后推</b>。先改后读看起来省一次判断，
+     * 实际留下的是"卡已改而端上永远不知道"这种最难查的半状态，所以照 {@link #append} 的同样纪律：
+     * 会话不见了就当这次没发生，不做"改完再悄悄不发事件"的兜底。
+     *
+     * @param conversationId 会话 id：只为取 userId（事件要推给对的人）。{@code append} 的 userId 是从它
+     *                       那次 {@code findOneAndUpdate} 的会话 post-image 上顺手拿的，而这里不写会话行、
+     *                       没有 post-image 可拿，只能自己 {@code find} 一次——这是本任务唯一一次额外的会话读，
+     *                       不是漏优化：别为此去改 {@code append}，也别给消息文档加 userId 字段（那是别的任务的树）
+     * @param messageId      消息 id
+     * @param content        新 content，整份替换
+     * @return 改完后的那条消息（AFTER 版本：调用方按它取 seq 与 type）
+     * @throws IllegalStateException 会话不存在（改之前就抛，消息一个字都没动），或消息不存在（同样什么都没改成）
+     */
+    public Document updateAndPublish(String conversationId, String messageId, String content) {
+        Document conversation = conversations().find(eq("_id", new ObjectId(conversationId))).first();
+        if (conversation == null) {
+            throw new IllegalStateException("会话不存在：" + conversationId);
+        }
+        Date now = new Date();
+        Document updated = messages().findOneAndUpdate(eq("_id", new ObjectId(messageId)),
+            combine(set("content", content), set("updateTime", now)),
+            new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER));
+        if (updated == null) {
+            throw new IllegalStateException("消息不存在，改不了：" + messageId);
+        }
+        // 与 append 同一条纪律：先落库后推；推失败由 publishQuietly 兜住，不影响这次修改
+        publishQuietly(conversation.getLong("userId"), RealtimeEvent.messageUpdated(
+            conversationId, messageId, updated.getLong("seq"), updated.getString("type"),
+            content, now.getTime()));
+        return updated;
     }
 
     /**
