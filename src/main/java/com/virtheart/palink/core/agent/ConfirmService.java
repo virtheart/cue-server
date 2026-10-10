@@ -17,6 +17,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.Collections;
@@ -145,48 +146,79 @@ public class ConfirmService {
     /**
      * 用户表态。
      *
-     * <p>时序是<b>"读卡片 → 认领 → 入队 → 改卡"</b>，每一处先后都在防一件具体的事：
+     * <p><b>账本那两步（认领 + 入队恢复任务）在一个事务里</b>，改卡（Mongo）排在最后：
      * <ul>
-     *   <li><b>先读卡片</b>：排队键要取自那张卡片消息（{@code TaskQueue#enqueueConfirm} 的解释），
-     *       而认领之后就没有"不改任何东西就能退回"的机会了。读不回来就整条拒绝、一个字都不改。</li>
-     *   <li><b>认领带 {@code status='PENDING'} 前置条件</b>：返回 0 说明这条已经被处理过（连点两次、
-     *       或回收器抢先），此时一个字都不许再动——重复入队等于让同一个提议再跑一次模型。</li>
-     *   <li><b>入队排在改卡之前</b>：入队花的是真钱（模型再跑一轮），改卡只是显示。反过来把改卡放在
-     *       前面，一次 Mongo 抖动就会让"用户已经点了同意"静默丢掉——账本已是终态而恢复永不发生，
-     *       那种半状态没人会去查。现在这个顺序里改卡失败留下的是<b>一张停在"待确认"的卡片</b>：
-     *       用户再点一次，认领返回 0，日志里多一行，不会重复执行。两个方向都有兜法，
-     *       只有这个顺序不会把表态吞掉。</li>
+     *   <li><b>全部成功</b>：账本 ALLOWED/DENIED、恢复任务已入队（排队键是卡片消息的 seq）、卡片已改写。</li>
+     *   <li><b>什么都没发生</b>：任一步抛出去，账本回到 PENDING、恢复任务不存在、卡片仍停在"待确认"——
+     *       三方一致，用户再点一次就是干净的一次。Mongo 不可用期间点卡会失败（可重试），这个代价是有意的：
+     *       整个系统的消息都在 Mongo 上，它挂了本来就没有能成的写。</li>
+     * </ul>
+     * 剩下的唯一方向是"改卡成功而提交失败"（连接在 commit 那一刻断）：卡片显示已表态、账本仍是 PENDING、
+     * 恢复任务不存在。它不会永久卡住——用户再点一次，认领照样成功，这一回把入队与改卡补齐。
+     * 反过来说，派发补充 §2 那个"账本终态而恢复永不发生"的残留方向被这一层消掉了。
+     *
+     * <p>时序里每一处先后都在防一件具体的事：
+     * <ul>
+     *   <li><b>归属比两次</b>：查询里那个 {@code user_id} 条件是真库那道边界（不许撤，由 Task 11 在真库上钉），
+     *       而它在这层不可观察；{@code uk_tool_call} 唯一 ⇒ 按 toolCallId 最多回一行 ⇒ Java 里再比一次
+     *       那一行的 userId，这段逻辑被删掉时单测立刻红。</li>
+     *   <li><b>认领之前先看状态</b>：不是 PENDING 就记 INFO 并返回——{@code AgentConfirmController}
+     *       那句"重复提交同样返回成功"落在这里，而且必须排在读卡片之前，否则卡片文档已经不在的重复点
+     *       会变成 404。它只是<b>提前退出</b>，不是幂等门：真并发仍然靠
+     *       {@link PendingConfirmMapper#toTerminal} 的返回值，两条都要在。</li>
+     *   <li><b>先读卡片再认领</b>：排队键取自那张卡片消息（{@link TaskQueue#enqueueConfirm} 的解释），
+     *       而认领之后就没有"不改任何东西就能退回"的机会了；读不回来、或它带不出一个可用的 seq，
+     *       就整条拒绝。</li>
+     *   <li><b>入队排在改卡之前</b>：入队花的是真钱（模型再跑一轮），改卡只是显示。两者如今又在同一个
+     *       事务里，"用户已经点了同意却被静默丢掉"这一类半状态不再有立足之地。</li>
      * </ul>
      *
-     * <p>改卡那一步<b>不加 try/catch</b>：异常从这里传出去就是这次请求失败，端上会看见；
-     * 在这里吞掉才是把同一件事藏第二次。
+     * <p>改卡那一步<b>不加 try/catch</b>：异常从这里传出去既是这次请求失败（端上会看见），也是回滚的信号
+     * （Spring 对未检查异常默认回滚）——吞掉它就等于把那个事务拆开。回滚本身要真库上的第二次请求
+     * 才看得见，mock 层钉不住，那条记账给 Task 11。
      *
      * @param userId     点的人，必须等于这条记录的归属人
      * @param toolCallId 框架的 {@code ToolUseBlock.id}
      * @param confirmed  true 同意，false 拒绝
      * @throws BizException 这条记录不存在、不属于这个人，或它指的那张卡片读不回来（三种都按"不存在"说，
      *                      哪一种都不外泄别人的账上有没有这个 id）
+     * @throws org.springframework.dao.DataAccessException 账本或队列那一步没写成，整个事务回滚
+     * @throws IllegalStateException 卡片改不出去（会话或那条消息不见了），同样把事务带回去
      */
+    @Transactional
     public void decide(Long userId, String toolCallId, boolean confirmed) {
         PendingConfirm row = pendingMapper.selectOne(Wrappers.<PendingConfirm>lambdaQuery()
             .eq(PendingConfirm::getToolCallId, toolCallId)
             .eq(PendingConfirm::getUserId, userId));
-        Document card = row == null ? null : readCard(row);
+        if (row == null || !userId.equals(row.getUserId())) {
+            // 不区分"没这条"和"不是你的"：后者等于告诉调用方这个 id 存在于别人的账上。
+            // SQL 里那个 user_id 条件是真库那道边界，这里这份是它在单测层唯一看得见的那一半——
+            // uk_tool_call 唯一，所以回出来的最多一行，比它的 userId 就等于判归属。
+            throw BizException.notFound("确认请求不存在");
+        }
+        if (!ConfirmStates.PENDING.equals(row.getStatus())) {
+            // 重复提交的落点（见方法注释）：走到这里说明这条已经落定，一个字都不许再动。
+            log.info("确认请求 {} 已是终态，忽略这次表态", toolCallId);
+            return;
+        }
+        Document card = readCard(row);
         if (card == null) {
-            // 两种"没有这张卡"合并处理：
-            //   1) 没这条，或者它属于别人——不区分"没这条"和"不是你的"，后者等于告诉调用方这个 id
-            //      存在于别人的账上；
-            //   2) 账本有行而卡片读不回来，即 openCard 那两种残留（message_id 停在空串 / 消息已不在会话里）。
-            // 第 2 种不许为它现编一个排序键：端上没有卡可点，而它也没有消息 seq 可用于排队，
-            // 留着的意义就是让 Task 10 的回收器按 expires_at 作废它。
+            // 账本有行而卡片读不回来：openCard 那两种残留（message_id 停在空串 / 消息已不在会话里），
+            // 以及带不出排队键的那种（seq 缺失或不是数字）。
+            // 都不许为它们现编一个排序键：端上没有卡可点，留着的意义就是让 Task 10 的回收器
+            // 按 expires_at 作废它。
             throw BizException.notFound("确认请求不存在");
         }
         String to = confirmed ? ConfirmStates.ALLOWED : ConfirmStates.DENIED;
         if (pendingMapper.toTerminal(row.getId(), to, LocalDateTime.now()) == 0) {
+            // 幂等门：与上面那次提前退出是两件事——并发里两条请求都可能带着 PENDING 读过来，
+            // 谁把状态翻成终态谁才算赢，输的这条从这里返回。
             log.info("确认请求 {} 已是终态，忽略这次表态", toolCallId);
             return;
         }
-        taskQueue.enqueueConfirm(row, card.getLong("seq"));
+        // readCard 已经保证 seq 是个 Number；这里不按 Long 强取——Document#getLong 是裸转型，
+        // 读到 Int32 就 CCE，而那已经是认领之后，正是本方法要消灭的那类残留。
+        taskQueue.enqueueConfirm(row, ((Number) card.get("seq")).longValue());
         messageWriter.updateAndPublish(row.getConversationId(), row.getMessageId(), withStatus(card, to));
     }
 
@@ -199,15 +231,21 @@ public class ConfirmService {
      * "这条确认请求没有卡"，不是一个十六进制解析错误。
      * （Task 7 给 {@code MessageWriter#updateAndPublish} 补的是同一条纪律。）
      *
+     * <p>{@code seq} 也在这里一起认：它是恢复任务的排队键，而 {@code Document#getLong} 是裸转型，
+     * 缺一个 seq 就让表态变成"账本终态、恢复没入队、卡片没改"。校验放在读的那一刻，调用方走的
+     * 就是<b>认领之前</b>那条 notFound 分支，不必为回滚再加一层。
+     *
      * @param row 账本行
-     * @return 消息文档；{@code message_id} 是空串/非法 id，或那条消息已经不在会话里时返回 null
+     * @return 消息文档；{@code message_id} 是空串/非法 id、那条消息已经不在会话里、
+     *         或它没带一个可当排队键用的数字 {@code seq} 时返回 null
      */
     private Document readCard(PendingConfirm row) {
         String messageId = row.getMessageId();
         if (!ObjectId.isValid(messageId)) {
             return null;
         }
-        return messageWriter.messages().find(eq("_id", new ObjectId(messageId))).first();
+        Document card = messageWriter.messages().find(eq("_id", new ObjectId(messageId))).first();
+        return card != null && card.get("seq") instanceof Number ? card : null;
     }
 
     /**

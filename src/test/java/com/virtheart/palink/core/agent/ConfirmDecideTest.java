@@ -48,15 +48,25 @@ import static org.mockito.Mockito.when;
  * 状态改不动时不许推事件、更不许入队；改成了就得按"读卡片 → 认领 → 入队 → 改卡"这个次序走一遍。
  * 重复点一次就多跑一次模型，那是要付钱也改不出新结果的事。
  *
- * <p>同一层的另外三条契约：
+ * <p>同一层的另外几条契约：
  * <ol>
  *   <li><b>恢复任务的排队键是卡片消息的 seq，不是账本行的 id</b>：两个自增空间不可比，
- *       排错序就会被普通回合的状态槽清理抹掉 ASKING 态（Task 3 的裁定）。</li>
+ *       排错序就会被普通回合的状态槽清理抹掉 ASKING 态（Task 3 的裁定）。取这个键必须在<b>认领之前</b>
+ *       就完成校验——认领之后才炸，留下的是"账本终态、恢复没入队、卡片没改"那种没人会去查的残留。</li>
  *   <li><b>卡片没落成的残留行等于没有这条</b>：那种行既没有可点的卡，也没有消息 seq 可用来排队，
  *       所以必须原样不动地拒绝，由 Task 10 的回收器按 TTL 作废（{@code ConfirmService#openCard}）。</li>
  *   <li><b>没带 confirmed 的请求体不能变成一次拒绝</b>：端上（Task 12）发的是这两个字段，
  *       少一个字段就是用户没表过态，替他的 Agent 记一笔 DENIED 是伪造表态。</li>
+ *   <li><b>归属在 Java 里也判一次</b>：查询里那个 {@code user_id} 条件是真库那道边界（Task 11 钉），
+ *       但它在这层不可观察（MyBatis-Plus 把列名与参数推迟到渲染 SQL 时才取）。{@code uk_tool_call} 唯一
+ *       ⇒ 按 toolCallId 最多回一行 ⇒ 拿那一行的 {@code userId} 再比一次，逻辑被删掉时这条就红。</li>
+ *   <li><b>重复点已经落定的行返回成功</b>：卡片文档那时可能已经不在了，那种情形不许变成 404——
+ *       控制器那句"重复提交同样返回成功"靠的是认领之前那次状态检查。</li>
  * </ol>
+ *
+ * <p>这层<b>钉不住</b>的两件事，都记在 Task 11 的账上：①查询里那个 {@code WHERE user_id}（桩看不见条件）；
+ * ②{@code decide} 上那个事务真的回滚（mock 没有第二次请求，看不见"账本回到 PENDING"）。
+ * 这里只钉"改卡那一步抛出去时异常原样传出"——吞掉它，事务就永远不会回滚。
  */
 class ConfirmDecideTest {
 
@@ -154,8 +164,8 @@ class ConfirmDecideTest {
     @Test
     void 改成了才推卡片并入队恢复任务() {
         when(pendingMapper.toTerminal(eq(5L), eq(ConfirmStates.DENIED), any())).thenReturn(1);
-        when(messageWriter.updateAndPublish(eq("c1"), anyString(), anyString()))
-            .thenReturn(new Document("seq", CARD_SEQ).append("type", "AUTHORIZATION"));
+        // 这里不 stub updateAndPublish 的返回值：decide 一个字都不读它（卡片是整份替换，回不回
+        // after-image 都不改变这条路径）。留一个"返回 Document"的桩等于在暗示一处并不存在的消费。
 
         service.decide(7L, "call-1", false);
 
@@ -191,19 +201,62 @@ class ConfirmDecideTest {
         assertThat(card.getJSONArray("fields").getJSONObject(0).getStr("oldValue")).isEqualTo("25");
     }
 
+    /**
+     * 这一条钉的是"<b>没有</b>这条记录"那一支：查不出来就说没有、并且什么都不写。
+     *
+     * <p>它<b>不</b>证明归属——mapper 是桩，递给它的条件长什么样在这里验不到：MyBatis-Plus 把列名与参数都推迟到
+     * 渲染 SQL 时取（Task 5 给 cue_agent 那条 WHERE 记过同一处限制，探针是 {@code getSqlSegment()} 抛
+     * "can not find lambda cache"）。归属由 {@link #别人的记录按不存在处理且什么都不写} 在 Java 那一半钉住，
+     * SQL 里那个 {@code WHERE user_id} 仍由 Task 11 在真库上钉。
+     */
     @Test
-    void 不是我的记录按不存在处理() {
-        // selectOne 带着 user_id 条件，别人的行查不出来。
-        // 这一层只能钉"查不出来就说没有、并且什么都不写"：mapper 是桩，递给它的条件长什么样
-        // 在这里验不到——MyBatis-Plus 把列名与参数都推迟到渲染 SQL 时取（探针：eq() 之后
-        // getParamNameValuePairs() 仍是 {}，而 getSqlSegment() 抛 "can not find lambda cache"），
-        // 这与 Task 5 给 cue_agent 那条 WHERE 记下的同一处限制一致，归属子句由 Task 11 在真库上钉。
+    void 没有这条记录时按不存在处理且什么都不写() {
         when(pendingMapper.selectOne(any())).thenReturn(null);
 
         assertThatThrownBy(() -> service.decide(8L, "call-1", true))
             .isInstanceOf(BizException.class)
             .hasMessageContaining("不存在");
         verifyNothingWritten();
+    }
+
+    /**
+     * 归属的 Java 那一半：查询里那个 {@code user_id} 条件在真库挡越权，而这层看得见的是<b>回出来的那一行</b>。
+     *
+     * <p>{@code uk_tool_call} 唯一（V3 的账本表），所以按 toolCallId 最多回一行 —— 比这一行的 userId 就等于
+     * 判归属，删掉那次比较这条用例立刻红（前一条做不到，因为它只让 stub 返回 null）。
+     * 认领 stub 成 1 是让变异暴露真实形状：少了比较，这条就会一路走完"认领 → 入队 → 改卡"，
+     * 也就是"任何登录用户猜一个 toolCallId 就能替别人点授权、顺带花我们的钱跑一轮模型"。
+     */
+    @Test
+    void 别人的记录按不存在处理且什么都不写() {
+        // row.userId=7L（setUp 给的就是这条），点的人换成 8L
+        when(pendingMapper.toTerminal(eq(5L), eq(ConfirmStates.ALLOWED), any())).thenReturn(1);
+
+        assertThatThrownBy(() -> service.decide(8L, "call-1", true))
+            .isInstanceOf(BizException.class)
+            .hasMessageContaining("不存在");
+        verifyNothingWritten();
+    }
+
+    /**
+     * 认领之前的状态检查：已经落定的重复提交返回成功，<b>哪怕那张卡片文档已经不在了</b>。
+     *
+     * <p>提前退出必须排在读卡片之前，否则 {@code AgentConfirmController} 类注释里那句"重复提交同样返回成功"
+     * 会在最常见的观察场合（卡片已被删/卡片没落成）变成 404。它只是提前退出，不是幂等门：
+     * 真并发仍然靠 {@code toTerminal} 的返回值，那条由 {@link #状态改不动时不入队也不推卡片} 钉。
+     */
+    @Test
+    void 已经终态的行不抛不写不推且卡片消失也一样() {
+        row.setStatus(ConfirmStates.ALLOWED);
+        stubCardFind(null);
+
+        service.decide(7L, "call-1", true);
+
+        verifyNothingWritten();
+        assertThat(logs.list).singleElement().satisfies(event -> {
+            assertThat(event.getLevel().levelStr).isEqualTo("INFO");
+            assertThat(event.getFormattedMessage()).contains("已是终态");
+        });
     }
 
     @Test
@@ -226,6 +279,66 @@ class ConfirmDecideTest {
             .isInstanceOf(BizException.class)
             .hasMessageContaining("不存在");
         verifyNothingWritten();
+    }
+
+    /**
+     * 排队键的校验必须在<b>认领之前</b>完成。
+     *
+     * <p>{@code card.get("seq")} 这一步在 bson 5.8 里是裸转型：seq 缺失就是 NPE。若它发生在
+     * {@code toTerminal} 已经认领之后（本条用例 stub 认领成功，就是为了暴露那个形状），留下的是
+     * 派发补充 §2 说不能留的那类残留：账本终态、恢复没入队、卡片没改，用户再点一次只在日志里多一行 INFO。
+     * {@code readCard} 已经在做"存在性"检查，把 seq 一起认了，就自然走认领<b>之前</b>那条 notFound 分支。
+     */
+    @Test
+    void 卡片没有seq时按不存在处理且不认领() {
+        // 一张有内容、有类型、就是没有 seq 的卡片文档
+        stubCardFind(new Document("type", "AUTHORIZATION").append("content", CARD_CONTENT));
+        when(pendingMapper.toTerminal(eq(5L), eq(ConfirmStates.ALLOWED), any())).thenReturn(1);
+
+        assertThatThrownBy(() -> service.decide(7L, "call-1", true))
+            .isInstanceOf(BizException.class)
+            .hasMessageContaining("不存在");
+        verifyNothingWritten();
+    }
+
+    /**
+     * {@code readCard} 认的是 {@code Number}，所以取排队键也要按 {@code Number} 取。
+     *
+     * <p>真实卡片由 {@code MessageWriter#append} 写的是 long（BSON Int64，读回 {@code Long}），
+     * 但 {@code Document#getLong} 是裸转型：一旦读到 Int32 就又是"认领之后才炸"，
+     * 与上一条只是换了个异常而已。
+     */
+    @Test
+    void 卡片seq是整数时也照样按它排队() {
+        stubCardFind(new Document("seq", (int) CARD_SEQ)
+            .append("type", "AUTHORIZATION").append("content", CARD_CONTENT));
+        when(pendingMapper.toTerminal(eq(5L), eq(ConfirmStates.ALLOWED), any())).thenReturn(1);
+
+        service.decide(7L, "call-1", true);
+
+        ArgumentCaptor<AgentTask> captor = ArgumentCaptor.forClass(AgentTask.class);
+        verify(taskMapper).insert(captor.capture());
+        assertThat(captor.getValue().getSeq()).isEqualTo(CARD_SEQ);
+    }
+
+    /**
+     * 改卡那一步（事务里最后做的那个 Mongo 写）抛出去就照原样传出去。
+     *
+     * <p>吞掉它，事务便不再回滚，"认领 + 入队"就此提交出去 —— 那正是本轮要消灭的残留方向。
+     * 这条只能钉"没被吞"：回滚本身要真库上的第二次请求才看得见（{@code decide} 上那个
+     * {@code @Transactional} 在这层完全不可观察，归 Task 11）。
+     */
+    @Test
+    void 改卡失败时异常原样传出而不被吞掉() {
+        when(pendingMapper.toTerminal(eq(5L), eq(ConfirmStates.ALLOWED), any())).thenReturn(1);
+        when(messageWriter.updateAndPublish(eq("c1"), eq(CARD_ID), anyString()))
+            .thenThrow(new IllegalStateException("会话不存在：c1"));
+
+        assertThatThrownBy(() -> service.decide(7L, "call-1", true))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("会话不存在");
+        // 入队确实排在改卡之前：这一步抛出去之后能整体回滚，靠的就是"两件事在同一个事务里"
+        verify(taskMapper).insert(any(AgentTask.class));
     }
 
     @Test

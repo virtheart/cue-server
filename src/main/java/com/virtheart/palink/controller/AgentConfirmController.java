@@ -23,8 +23,9 @@ import org.springframework.web.bind.annotation.RestController;
  * 而它的 {@code type} 被 {@code MessageSendDTO} 的 {@code @Pattern} 限死在
  * TEXT/IMAGE/FILE/ORDER，AUTHORIZATION 根本进不去；决策更没有"内容"可当正文发。
  *
- * <p>归属不在这个类里判：userId 只从会话取、一路传进 {@link ConfirmService#decide}，由那条查询自己
- * 带上 user_id 条件——和 {@code AgentController} 同一个口径，少传一个参数就是越权。
+ * <p>归属不在这个类里判：userId 只从会话取、一路传进 {@link ConfirmService#decide}，那边比两次——
+ * 查询自己带上 {@code user_id} 条件（真库那道边界），回出来的那一行再在 Java 里比一次。
+ * 和 {@code AgentController} 同一个口径，少传一个参数就是越权。
  */
 @RestController
 @SaCheckLogin
