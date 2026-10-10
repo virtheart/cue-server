@@ -113,6 +113,15 @@ public class ConfirmService {
      * 两种行的状态都是 PENDING，最终由 Task 10 的回收器按 {@code expires_at} 作废——作废路径
      * 本来就是为它们存在的，多删一次反而要把它们抹掉。
      *
+     * <p><b>同一次调用已经有行时复用那一行</b>（{@code tool_call_id} 上是裸唯一键
+     * {@code uk_tool_call}，V3:30）：一条回合同时挂两块、用户只点了其中一块时，框架会把没被应答的
+     * 那块重新停在 ASKING 上再交回 {@code AgentReplyService#handleAsking}（见那里的注释），
+     * 于是同一张卡会被再开一次。不兜住就是 {@code DuplicateKey} ⇒ 任务 FAILED ⇒ 用户这次点下去
+     * 什么也没留下（再点也被 {@link #decide} 当终态忽略）。兜住之后这一轮收在"仍等用户表态"：
+     * 不新增行、不新增卡、不抛。
+     * <b>这是兜住，不是终态设计</b>——"答一张卡是否该把整批挂起调用一起答掉"（以及被批准那一块
+     * 为什么在这一轮仍然没执行）归控制器的多卡语义决定，随那条决定一起写进 spec。
+     *
      * @param task  当前任务（提供 conversationId / agentId / userId）
      * @param agent 当前档案，且必须是<b>已反映本轮已生效的 persona 写入</b>的那一行：恢复回合
      *              （Task 9）里第一次提议被批准后工具会写 {@code cue_agent}，第二次提议的旧值要取写后的
@@ -120,9 +129,19 @@ public class ConfirmService {
      *              这一点由调用方保证：{@code AgentReplyService.handleAsking} 在发卡片前按
      *              {@code (id, userId)} 重读一次档案，读不到才退回手上那一份
      * @param block 被挂起的调用
-     * @return 落库后的行（messageId 已回填成卡片消息的 id）
+     * @return 账本行：这次新落成的那一条，或这次调用<b>已经有</b>的那一条（原样返回，不改它任何一列）
      */
     public PendingConfirm openCard(AgentTask task, Agent agent, ToolUseBlock block) {
+        // 先问"这张卡是不是已经开过"，再决定插不插：递给它的就是 block 的 id，
+        // 而那一列上有 uk_tool_call——同一次调用最多一行，所以这一问最多回一条（复用查找的键
+        // 为什么写成具名方法而不是 wrapper，见 PendingConfirmMapper#selectByToolCallId 的注释）。
+        PendingConfirm existing = pendingMapper.selectByToolCallId(block.getId());
+        if (existing != null) {
+            // INFO 而不是 WARN：这是兜住路径的正常收场（仍等用户表态），不是运维要处理的事
+            log.info("这次调用已经有账本行，卡片不重开：pending={} tool_call_id={} 状态={}",
+                existing.getId(), existing.getToolCallId(), existing.getStatus());
+            return existing;
+        }
         PendingConfirm row = new PendingConfirm();
         row.setConversationId(task.getConversationId());
         row.setAgentId(task.getAgentId());
@@ -167,14 +186,14 @@ public class ConfirmService {
      * <p>这条 {@link UserMessage} <b>不带正文</b>，是核过框架的：空 content 被构造直接收下
      * （{@code Msg.java:149-153} 把 null 折成空表，{@code :166} 调用的
      * {@code validateRoleContent} 在 {@code :181-183} 遇到空 content 直接 return），而 HITL 那一条
-     * 分支压根不把这封信追加进上下文（{@code ReActAgent.java:1752-1756} 只调
+     * 分支压根不把这封信追加进上下文（{@code ReActAgent.java:1751-1757} 只调
      * {@code validateAndAcceptConfirmResults} 与 {@code resumeAgent()}，{@code addToContext} 只出现在
      * :1747 与 :1766 那两条普通分支）。所以不需要占位文本：这条不是给人看的消息，是配对用的信封，
      * 塞一句假话反倒会被模型当人话读进去。
      *
      * <p>用的是 {@code ConfirmResult} 的<b>两参</b>构造（{@code ConfirmResult.java:48-50}，
      * {@code rules} 为 null）：本产品没有"以后都允许这一类操作"这个选项，用户点头的只<b>这一次</b>。
-     * 框架只在 rules 非空时才往权限引擎里加规则（{@code ReActAgent.java:1978-1982}），于是恢复回合
+     * 框架只在 rules 非空时才往权限引擎里加规则（{@code ReActAgent.java:1976-1984}），于是恢复回合
      * 沿用挂起那轮落库的同一张表，<b>不会被 enrich</b>——恢复路径第一次真跑时核对的就是这件事
      * （派发补充 §4），断言在 {@code AgentReplyResumeTest}。
      *

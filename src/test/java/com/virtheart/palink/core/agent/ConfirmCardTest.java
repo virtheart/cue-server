@@ -236,8 +236,10 @@ class ConfirmCardTest {
                 Map.of("age", 26)));
         LocalDateTime after = LocalDateTime.now();
 
-        // 顺序本身：插入 → 发消息 → 回填。把 insert 挪到 append 之后，这一条就红
+        // 顺序本身：先问"这张卡开过没有" → 插入 → 发消息 → 回填。把 insert 挪到 append 之后，
+        // 或把那一问撤掉（那就等于放任同一次调用再插一次撞 uk_tool_call），这一条就红
         InOrder ordered = inOrder(mapper, writer);
+        ordered.verify(mapper).selectByToolCallId("call-9");
         ordered.verify(mapper).insert(any(PendingConfirm.class));
         // 交给 insert 的那一瞬 message_id 必须是空串而不是 null：V3 那一列 NOT NULL 且没有默认值，
         // 而 MyBatis-Plus 把 null 字段整个从 INSERT 里省掉（yaml 的 db-config 没有 insert-strategy
@@ -264,6 +266,45 @@ class ConfirmCardTest {
         assertThat(proposed.getStr("id")).isEqualTo("call-9");
         assertThat(proposed.getStr("name")).isEqualTo(AgentPermissions.PERSONA_TOOL);
         assertThat(proposed.getJSONObject("input").getInt("age")).isEqualTo(26);
+    }
+
+    /**
+     * 同一次调用已经有账本行时<b>复用那一行</b>：不插、不发卡片消息、不改回填（I-3 的兜住）。
+     *
+     * <p>为什么这条必须存在：一条回合同时挂两块、用户只点了其中一块时，框架会把没被应答的那块
+     * 重新停在 ASKING 上再交回 {@code AgentReplyService#handleAsking}，于是同一个
+     * {@code tool_call_id} 会被第二次交给 {@code openCard}。那一列上是裸唯一键
+     * {@code uk_tool_call}（V3:30），照原样再插一次就是 {@code DuplicateKey} ⇒ 任务 FAILED ⇒
+     * 用户这次点下去什么也没留下。
+     *
+     * <p>这一条同时钉住<b>问出去的就是这次调用的 id</b>：桩按 {@code "call-12"} 具名作答，
+     * 传错参数（传工具名、传会话 id、传 null）就一律问不到那行，于是又走回插行的路而红。
+     * 至于"id 落进 SQL 之后走的是不是 {@code tool_call_id} 那一列"，本层钉不住
+     * （MyBatis-Plus 延迟绑定，Task 5 / 8 / 9 同一面墙），归 Task 11 的真库断言。
+     */
+    @Test
+    void 同一次调用已经有行时复用那一行而不重开卡片() {
+        PendingConfirmMapper mapper = mock(PendingConfirmMapper.class);
+        MessageWriter writer = mock(MessageWriter.class);
+        // 卡片消息照旧"落得成"：不兜住时那条 insert 的断言要红在"多插了一行"上，而不是先炸在 null 上
+        when(writer.append(any(), any(), any(), any(), any(), any()))
+            .thenReturn(new Document("_id", new ObjectId()));
+        PendingConfirm existing = new PendingConfirm();
+        existing.setId(42L);
+        existing.setToolCallId("call-12");
+        existing.setStatus(ConfirmStates.PENDING);
+        existing.setMessageId("");
+        when(mapper.selectByToolCallId("call-12")).thenReturn(existing);
+
+        PendingConfirm row = new ConfirmService(mapper, writer, mock(TaskQueue.class))
+            .openCard(task(), agent(), new ToolUseBlock("call-12", AgentPermissions.PERSONA_TOOL,
+                Map.of("age", 26)));
+
+        // 交给用户的就是账本里那一行本身（不是新造的一份，也不许顺手改它的状态）
+        assertThat(row).isSameAs(existing);
+        verify(mapper, never()).insert(any(PendingConfirm.class));
+        verify(mapper, never()).updateById(any(PendingConfirm.class));
+        verify(writer, never()).append(any(), any(), any(), any(), any(), any());
     }
 
     /** 账本写不进去就不许发消息：反过来留下的是一张点了没反应的卡片。 */

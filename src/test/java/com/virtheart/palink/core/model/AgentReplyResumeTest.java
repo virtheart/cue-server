@@ -15,14 +15,15 @@ import com.virtheart.palink.core.agent.SandboxToolFactory;
 import com.virtheart.palink.core.agent.TaskQueue;
 import com.virtheart.palink.core.agent.TaskTrigger;
 import com.virtheart.palink.core.sandbox.SandboxLifecycle;
+import com.virtheart.palink.core.sandbox.SandboxStates;
 import com.virtheart.palink.entity.Agent;
 import com.virtheart.palink.entity.AgentTask;
 import com.virtheart.palink.entity.ModelConfig;
 import com.virtheart.palink.entity.PendingConfirm;
+import com.virtheart.palink.entity.Sandbox;
 import com.virtheart.palink.mapper.AgentMapper;
 import com.virtheart.palink.mapper.PendingConfirmMapper;
 import io.agentscope.core.event.ConfirmResult;
-import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolCallState;
@@ -47,6 +48,7 @@ import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +63,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -92,13 +95,20 @@ import static org.mockito.Mockito.when;
  *   <li>拒绝 ⇒ 递回的是 {@code confirmed=false}、工具一次都不执行、而 Agent 那句解释照写
  *       （spec §4.3 第二行；addenda §1 明说这一句要保留）。</li>
  *   <li>只有 ALLOWED 算点头：账面以外的状态一律按"没同意"递回框架。
- *       <b>关于"作废"</b>：Task 8 的裁定是认领失败就不入队，所以 {@code resume()} 见不到 EXPIRED，
- *       addenda §1 因此撤掉了 spec 要求的 {@code StopWhenAllDenied} 中间件、也撤掉了 EXPIRED 分支。
- *       "作废不入队、不跑模型"那条路归 Task 10（入队前作废 + 回收器），不在本文件里假装存在。</li>
- *   <li>恢复回合读的是注入的那个 store（{@code getVersioned} 每回合一次），且不读 Mongo 历史。</li>
+ *       <b>关于"作废"</b>：{@code resume()} 见不到 EXPIRED 这句话<b>是靠别处的行为才成立的</b>——
+ *       Task 8 认领失败就不入队，而 Task 10 的 {@code expireStale} <b>不入队</b>（addenda §1 的裁定，
+ *       本轮刚把计划与 spec 改成与它一致）；回收器哪天入队，EXPIRED 立刻可达、被撤掉的那个
+ *       {@code StopWhenAllDenied} 也就重新有了读者。这里种的是账面以外的状态，钉的是判据本身，
+ *       不是在声明"这种状态可达"。</li>
+ *   <li>恢复回合读的是注入的那个 store：框架每回合自己读一次，恢复回合另加本层那一次
+ *       "挂起的调用还在不在"的前置读（I-2），两个回合合起来三次；且不读 Mongo 历史。</li>
  *   <li>清状态槽只发生在普通回合（两个回合合起来 {@code delete} 恰好一次）。</li>
  *   <li>恢复回合里第二次提议的卡片旧值来自重读（Task 6 写在 {@code @param agent} 上的验收条件）。</li>
  *   <li>账本行不见了就说清是哪一条，人与 id 两个坐标都给出来。</li>
+ *   <li>挂起的调用已经不在这条会话的状态里时响亮地失败，不让模型对着一张没法执行的卡说一句话
+ *       （I-2 的两种收场：槽被中间那一轮清空、槽里换成另一条调用；失败点仍在 guard 内，沙盒照旧停）。</li>
+ *   <li>一条回合同时挂两张卡、只点其中一张时，重新挂起不再重开已有的那张（I-3 的<b>兜住</b>，
+ *       不是终态设计：多卡语义归控制器那条最终复核的决定）。</li>
  * </ol>
  *
  * <p>模型全部是脚本化的假实现（经 Mockito 的 ModelCatalog/ModelFactory 组装进 ModelRouter），
@@ -112,7 +122,10 @@ class AgentReplyResumeTest {
     /** 第一次挂起的那次调用 id：账本、store、恢复信封三处都靠它配对。 */
     private static final String CALL_ID = "call-persona";
 
-    /** 恢复回合里模型再提一次时用的调用 id（与第一张卡不是同一次调用）。 */
+    /**
+     * 第二条调用 id：恢复回合里模型再提一次时用它，I-3 那条用例里它也当"同一轮里另一张还挂着的
+     * 兄弟卡"用（两处要的不是同一次调用，与 {@link #CALL_ID} 都不是）。
+     */
     private static final String SECOND_CALL_ID = "call-persona-2";
 
     private MessageWriter messageWriter;
@@ -137,12 +150,14 @@ class AgentReplyResumeTest {
     /** 两个回合共用一个 store —— 这条用例之所以存在的理由（类注释）。 */
     private AgentStateStore store;
 
-    /** 框架与 runner 的日志收进内存，裸跑输出保持干净（同 {@code AgentReplyServiceTest} 的做法）。 */
+    /** 框架、runner 与账本（ConfirmService）的日志收进内存，裸跑输出保持干净（同 {@code AgentReplyServiceTest} 的做法）。 */
     private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
 
     private Logger coreLogger;
 
     private Logger runnerLogger;
+
+    private Logger confirmLogger;
 
     @BeforeEach
     void setUp() {
@@ -153,6 +168,10 @@ class AgentReplyResumeTest {
         runnerLogger = (Logger) LoggerFactory.getLogger(AgentReplyService.class);
         runnerLogger.addAppender(logs);
         runnerLogger.setAdditive(false);
+        // 卡片复用那一步要说得出话（I-3 的兜住不能是静默的），所以它的 logger 也收进来
+        confirmLogger = (Logger) LoggerFactory.getLogger(ConfirmService.class);
+        confirmLogger.addAppender(logs);
+        confirmLogger.setAdditive(false);
 
         messageWriter = mock(MessageWriter.class);
         agentMapper = mock(AgentMapper.class);
@@ -187,6 +206,8 @@ class AgentReplyResumeTest {
         coreLogger.setAdditive(true);
         runnerLogger.detachAppender(logs);
         runnerLogger.setAdditive(true);
+        confirmLogger.detachAppender(logs);
+        confirmLogger.setAdditive(true);
         logs.stop();
     }
 
@@ -211,6 +232,19 @@ class AgentReplyResumeTest {
         agent.setGender("FEMALE");
         agent.setAge(age);
         return agent;
+    }
+
+    /**
+     * @return 一个"这一轮确实起过沙盒"的账本行；用在 guard 里抛出去的那条路径上，
+     *         证明 {@code finally} 照旧按"任务结束即停"以空串停掉它（同 {@code AgentReplyServiceTest} 那条钉子）
+     */
+    private static Sandbox runningSandbox() {
+        Sandbox sandbox = new Sandbox();
+        sandbox.setId(9L);
+        sandbox.setAgentId(3L);
+        sandbox.setState(SandboxStates.RUNNING);
+        sandbox.setExpiresAt(LocalDateTime.now().plusMinutes(30));
+        return sandbox;
     }
 
     /**
@@ -283,14 +317,33 @@ class AgentReplyResumeTest {
     /**
      * @param callId 这次调用的 id
      * @param args   提议的参数
+     * @return 一次 {@code agent_update_persona} 提议的调用块
+     */
+    private static ToolUseBlock toolUse(String callId, Map<String, Object> args) {
+        // content 是入参的 JSON 文本：框架执行工具前校验的是它，不是 input（ToolExecutor.java:204）
+        return ToolUseBlock.builder().id(callId).name(AgentPermissions.PERSONA_TOOL)
+            .input(args).content(JSONUtil.toJsonStr(args)).build();
+    }
+
+    /**
+     * @param callId 这次调用的 id
+     * @param args   提议的参数
      * @return 一次 {@code agent_update_persona} 提议（框架会把它 park 住，工具方法体一次都不进）
      */
     private static ChatResponse proposal(String callId, Map<String, Object> args) {
-        // content 是入参的 JSON 文本：框架执行工具前校验的是它，不是 input（ToolExecutor.java:204）
-        ContentBlock toolUse = ToolUseBlock.builder().id(callId).name(AgentPermissions.PERSONA_TOOL)
-            .input(args).content(JSONUtil.toJsonStr(args)).build();
         return ChatResponse.builder().id("r-" + callId)
-            .content(List.of(toolUse)).finishReason("tool_calls").build();
+            .content(List.of(toolUse(callId, args))).finishReason("tool_calls").build();
+    }
+
+    /**
+     * 一条回合同时提议两次调用（模型可以在一个回包里给多个 tool_use）——I-3 那条用例的入口形状。
+     *
+     * @return 带着两块提议的回包；两块都会被权限门 park 住
+     */
+    private static ChatResponse twoProposals() {
+        return ChatResponse.builder().id("r-two")
+            .content(List.of(toolUse(CALL_ID, Map.of("age", 26)), toolUse(SECOND_CALL_ID, Map.of("age", 27))))
+            .finishReason("tool_calls").build();
     }
 
     /**
@@ -346,6 +399,35 @@ class AgentReplyResumeTest {
     }
 
     /**
+     * 跑一个普通回合，让<b>两条</b> {@code agent_update_persona} 提议一起停在 ASKING 上（I-3 的入口）。
+     *
+     * <p>一个回包里给两个 tool_use 是模型合法的输出形状，框架对每一个 ASKING 块都开一张卡
+     * （{@code AgentReplyService.handleAsking}），于是账本两行、卡片两条，都指向同一个挂起状态槽。
+     *
+     * @return {@code openCard} 真插进账本的那两行（id 就地补成 11L / 12L，状态仍是 PENDING）
+     */
+    private List<PendingConfirm> parkTwoCalls() {
+        stubHistory();
+        when(modelFactory.create(any())).thenReturn(new ScriptedModel(n -> twoProposals()));
+
+        service().run(turnTask());
+
+        ArgumentCaptor<PendingConfirm> inserted = ArgumentCaptor.forClass(PendingConfirm.class);
+        verify(pendingMapper, times(2)).insert(inserted.capture());
+        verify(messageWriter, times(2)).append(eq(CONVERSATION), eq("AGENT"), eq(3L),
+            eq("AUTHORIZATION"), any(), any());
+        verify(messageWriter, never()).append(eq(CONVERSATION), eq("AGENT"), eq(3L), eq("TEXT"), any(), any());
+        verify(agentMapper, never()).update(any(Agent.class), any());
+        List<PendingConfirm> rows = inserted.getAllValues();
+        assertThat(rows).extracting(PendingConfirm::getToolCallId)
+            .containsExactlyInAnyOrder(CALL_ID, SECOND_CALL_ID);
+        // id 空间由数据库自增给：桩不会填，恢复回合与卡片复用都靠它
+        rows.get(0).setId(11L);
+        rows.get(1).setId(12L);
+        return rows;
+    }
+
+    /**
      * 把账本改成用户表过态的样子，然后跑恢复回合。
      *
      * @param row    {@link #parkOneCall()} 拿回来的账本行
@@ -369,13 +451,11 @@ class AgentReplyResumeTest {
 
         runResume(row, ConfirmStates.ALLOWED, resume);
 
-        // 确认位：ALLOWED ⇒ true。resumeInput 的返回就是递给 call() 的那条 Msg，
-        // 所以这里既钉"runner 交了哪个位"，也钉那条 Msg 里配对用的调用 id。
-        // 信封的完整形状（name/input/content）由 恢复信封带的是被挂起那次调用的完整形状 那条钉。
+        // 确认位：ALLOWED ⇒ true。钉法是"生产实际递出去的那一份"——verify 认的是同一个 row 实例与
+        // 那个位，而"真工具真跑了"由下面的 agentMapper.update 认，信封形状（id/name/input/content）
+        // 由 恢复信封带的是被挂起那次调用的完整形状 认。这里不再自己调一次 resumeInput 去检查返回值：
+        // 那拿到的是新造的对象，不是递给框架的那份，三套机制里它是最弱的一套。
         verify(confirmService).resumeInput(same(row), eq(true));
-        ConfirmResult sent = firstConfirmResult(confirmService.resumeInput(row, true));
-        assertThat(sent.isConfirmed()).isTrue();
-        assertThat(sent.getToolCall().getId()).isEqualTo(CALL_ID);
 
         // 框架按 id 配对上之后真的执行了工具：写的是被点头那份参数，归属仍是构造里绑定的 context
         ArgumentCaptor<Agent> patch = ArgumentCaptor.forClass(Agent.class);
@@ -389,11 +469,14 @@ class AgentReplyResumeTest {
         // 清状态槽只发生在普通回合：两个回合合起来恰好一次。恢复回合清了就没有 ASKING 态可配对，
         // 用户点的那次同意会永远送不回去（Task 3 的裁定）。
         verify(store, times(1)).delete("1", CONVERSATION);
-        // 恢复回合读的还是这一个 store：每回合一次读，两个回合两次
-        verify(store, times(2)).getVersioned(eq("1"), eq(CONVERSATION), eq("agent_state"), eq(AgentState.class));
+        // 恢复回合读的还是这一个 store：框架每回合自己读一次（activateSlotForContext），
+        // 恢复回合另加本层那一次前置检查（requireAskingCallStillPending 沿的是同一个公开口子、
+        // 同一组坐标），所以两个回合合起来三次。钉的是"读的都注入的这一个 store、都落在这一格"，
+        // 不是次数本身——次数变了要说清是谁读的。
+        verify(store, times(3)).getVersioned(eq("1"), eq(CONVERSATION), eq("agent_state"), eq(AgentState.class));
         // 恢复回合沿用库里那份权限表（派发补充 §4 要核的事）：把这一回合落库的状态抓出来按值比，
         // 现实是全等仍然成立——框架在这条路上没有给持久 context 追加过规则（没 enrich）：唯一的加规则
-        // 点在 ReActAgent.java:1978-1982，它只在 ConfirmResult.getRules() 非空时才
+        // 点在 ReActAgent.java:1976-1984，它只在 ConfirmResult.getRules() 非空时才
         // permissionEngine.addRule(...)，而我们用的是两参构造（ConfirmResult.java:48-50，rules=null，
         // 产品上没有"以后都允许"这个选项）。于是 AgentReplyServiceTest 里那条 isEqualTo(forTask())
         // 的全等断言不用改成子集，"全等"这件事在普通回合与恢复回合都还钉着。
@@ -411,10 +494,15 @@ class AgentReplyResumeTest {
     /**
      * 只有 ALLOWED 算点头。
      *
-     * <p>真跑起来 {@code resume()} 见不到 EXPIRED（Task 8：认领失败就不入队；addenda §1 因此撤了
-     * EXPIRED 分支与那个中间件），这条种的是账面以外的状态，钉的是判据本身：
-     * 写成"不是 DENIED 就算同意"时，这张没人表过态的卡会被当成同意放行——
-     * 而只看 ALLOWED/DENIED 两种行是测不出差别的（那两个值在两种写法下结果相同）。
+     * <p>这条种的是账面以外的状态（EXPIRED），钉的是判据本身：写成"不是 DENIED 就算同意"时，
+     * 这张没人表过态的卡会被当成同意放行——而只看 ALLOWED/DENIED 两种行测不出差别
+     * （那两个值在两种写法下结果相同，Task 9 报告 §7a 记的就是这个算术）。
+     *
+     * <p>它在生产里今天走不到，而<b>这句只靠一件别处的行为撑着</b>：Task 10 的 {@code expireStale}
+     * 不入队（addenda §1 的裁定；回收器若入队，这条立刻可达、那个被撤掉的中间件也就重新有了读者）。
+     * 所以这里种的是一个<b>不该由 {@code resume()} 收到</b>的状态，不是在声明它能被收到。
+     * 真收到了也没有第二条路：这一条用例演的是"照样按没同意交给框架走完"，
+     * 挂起态是否还在由本层那句前置检查兜（{@code AgentReplyService#requireAskingCallStillPending}）。
      */
     @Test
     void 没落在ALLOWED上的状态一律按没同意递回框架() {
@@ -424,8 +512,8 @@ class AgentReplyResumeTest {
 
         runResume(row, ConfirmStates.EXPIRED, new ScriptedModel(n -> text("这张卡过期了，我先不动你的设定")));
 
+        // 只钉"生产实际递出去的那一份"：同一个 row 实例 + 确认位 false（信封形状另有一条用例钉）
         verify(confirmService).resumeInput(same(row), eq(false));
-        assertThat(firstConfirmResult(confirmService.resumeInput(row, false)).isConfirmed()).isFalse();
         verify(agentMapper, never()).update(any(Agent.class), any());
     }
 
@@ -445,11 +533,9 @@ class AgentReplyResumeTest {
 
         runResume(row, ConfirmStates.DENIED, resume);
 
-        // (a) DENIED ⇒ 递回框架的确认位是 false（"别把没点头当成点头"）
+        // (a) DENIED ⇒ 递回框架的确认位是 false（"别把没点头当成点头"）——认的是生产实际递出去的那一份，
+        // 不再自己调一次 resumeInput 检查返回值（那是新造的对象；形状另有 恢复信封… 那条钉）
         verify(confirmService).resumeInput(same(row), eq(false));
-        ConfirmResult sent = firstConfirmResult(confirmService.resumeInput(row, false));
-        assertThat(sent.isConfirmed()).isFalse();
-        assertThat(sent.getToolCall().getId()).isEqualTo(CALL_ID);
         // (b) 工具方法体一次都没进
         verify(agentMapper, never()).update(any(Agent.class), any());
         // (c) 那句解释就是本轮产出，照常写回（addenda §1：这一句要保留）
@@ -468,12 +554,17 @@ class AgentReplyResumeTest {
      * 恢复信封带的是被挂起那次调用的完整形状：框架按 id 配对，而执行前用 {@code content} 校验参数
      * （{@code ToolExecutor.java:204}），所以 id、name、input、content 四样一个都不能少。
      *
-     * <p>正文那一半也是框架事实，不是猜的：{@code Msg} 的构造允许空正文（{@code Msg.java:149-166}，
-     * 校验入口 {@code :166} → {@code validateRoleContent} 在 {@code :182} 遇到空 content 直接 return），
-     * 而 HITL 分支压根不把这封信追加进上下文（{@code ReActAgent.java:1753-1757} 只调
+     * <p>正文那一半也是框架事实，不是猜的：{@code Msg} 的构造允许空正文（{@code Msg.java:149-153}
+     * 把 null 折成空表，校验入口 {@code :166} → {@code validateRoleContent} 在 {@code :181-183}
+     * 遇到空 content 直接 return），
+     * 而 HITL 分支压根不把这封信追加进上下文（{@code ReActAgent.java:1751-1757} 只调
      * {@code validateAndAcceptConfirmResults} 与 {@code resumeAgent()}；{@code addToContext} 只在
      * :1747 与 :1766 那两条普通分支上）。于是这里<b>不需要占位正文</b>：
      * 这条不是给人看的消息，是配对用的信封，塞一句假话反而会被模型当成人说的话。
+     *
+     * <p>这一条同时是"信封形状"唯一的钉子：另外两条用例里那两次 {@code resumeInput} 的直接再调用
+     * 拿到的是<b>新造的对象</b>、不是生产递给框架的那一份，已经删掉；"runner 交的是哪一份"由
+     * {@code verify(confirmService).resumeInput(same(row), eq(…))} 与"工具真跑了／真没跑"共同钉。
      */
     @Test
     void 恢复信封带的是被挂起那次调用的完整形状() {
@@ -604,6 +695,147 @@ class AgentReplyResumeTest {
         // 一句确认都没递出去，一轮模型都没起
         verify(confirmService, never()).resumeInput(any(), anyBoolean());
         verify(modelFactory, never()).create(any());
+    }
+
+    /**
+     * 挂起态已经不在了，恢复要响亮地失败，而不是让模型对着一张没法执行的卡说一句话（I-2）。
+     *
+     * <p>跑的是真实存在的那条时序（Task 9 报告 §3 探针 A 记的就是它）：卡片还挂着 PENDING ⇒ 用户先发了
+     * 一条新消息 ⇒ 那个普通回合按 Task 3 的裁定清了状态槽（挂起的调用随之失效）⇒ 他再来点那张没作废的卡
+     * ⇒ {@code decide} 只认账本状态，认领得到 PENDING 行、CONFIRM 任务照旧入队。没有这道检查时框架走
+     * 普通分支（{@code ReActAgent.java:1743-1749}），把那封只有元数据的信封当成一条<b>空正文的 USER 消息</b>
+     * 追加进上下文再问模型：被批准的调用一次都没跑，会话里多一句用户没要的回复，账本还写着 ALLOWED——
+     * 三个信号全是静默的。现在任务落 FAILED，日志自己说清为什么。
+     *
+     * <p>为什么这道检查必须在这里，而不能寄望于"入队的人先看过状态"：本层看不到入队那一步，
+     * 而 {@code TaskTrigger.TIMER} / {@code WEBHOOK} 已经声明了却还没有入队点。今天唯一挡着这条路的
+     * 是"回收器不入队"（addenda §1 的裁定，它靠 Task 10 的 {@code expireStale} 不调 {@code enqueueConfirm}
+     * 才成立）——那是一件别处的行为，不是一条能响的检查。
+     *
+     * <p>失败点排在 {@code drive} 的 guard <b>之内</b>、{@code call} 之前（Task 3 复核留下的那条要求：
+     * 本轮任何会抛的动作都不许绕过"任务边界停沙盒"），所以这条用例同时钉住沙盒照旧以空串停掉。
+     */
+    @Test
+    void 挂起的调用已不在状态里时恢复要响亮地失败而不是出幽灵回复() {
+        when(agentMapper.selectOne(any())).thenReturn(agent(null));
+        PendingConfirm row = parkOneCall();
+        row.setStatus(ConfirmStates.ALLOWED);
+
+        // 用户没点卡片，先发了一条新消息：那个普通回合清了状态槽，也把自己那份状态写了回去
+        when(modelFactory.create(any())).thenReturn(new ScriptedModel(n -> text("我先答一句别的")));
+        service().run(turnTask());
+        verify(messageWriter).append(CONVERSATION, "AGENT", 3L, "TEXT", "我先答一句别的", "FINAL");
+
+        // 他随后点那张还挂在账本上的卡：CONFIRM 任务入队，恢复回合开始
+        clearInvocations(modelFactory, messageWriter, lifecycle);
+        Sandbox sandbox = runningSandbox();
+        when(lifecycle.currentFor(3L)).thenReturn(sandbox);
+        when(pendingMapper.selectOne(any())).thenReturn(row);
+        // 这句就是"幽灵回复"：跑到模型才看得见，所以它一次都不该被问起
+        when(modelFactory.create(any())).thenReturn(new ScriptedModel(n -> text("这句用户没要")));
+
+        assertThatThrownBy(() -> service().run(confirmTask(row.getId())))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("挂起的调用已不在这条会话的状态里")
+            .hasMessageContaining(CALL_ID);
+
+        // 框架一次都没被问到：没有第二轮模型，会话里也就没有那句幽灵回复
+        verify(modelFactory, never()).create(any());
+        verify(messageWriter, never()).append(any(), any(), any(), any(), any(), any());
+        // 抛出去的地方仍在 guard 里：沙盒照旧按"任务结束即停"以空串停
+        verify(lifecycle).release(sandbox, "");
+    }
+
+    /**
+     * 状态槽里换成了<b>另一条</b> ASKING 调用时，也要由本层先点名"找而找不到的那一次调用"（I-2 的另一半收场）。
+     *
+     * <p>Task 9 报告 §3 探针 B 实测的形状：卡片 A 还挂着 ⇒ 用户发新消息 ⇒ 那一轮清了槽、又挂起一张新卡 B
+     * ⇒ 他回来点 A。以前框架按 id 配不上对，抛的是
+     * {@code ConfirmResult references non-ASKING tool call ID: call-persona. Expected: [call-persona-2]}
+     * （{@code ReActAgent.java:1885-1890}）——至少是响的，但那句话报的是"期望哪些 id"，
+     * 读的人还得自己反推是那张卡被顶掉了。现在本层在把信封递给框架<b>之前</b>就拦下，说的是要找的那一次
+     * 调用不见了。这条用例同时钉住检查认的是 <b>id</b>，不是"槽里随便还有条 ASKING 就行"。
+     */
+    @Test
+    void 状态槽里是另一条挂起的调用时也点名不见的那一条() {
+        when(agentMapper.selectOne(any())).thenReturn(agent(null));
+        PendingConfirm first = parkOneCall();
+        first.setStatus(ConfirmStates.ALLOWED);
+
+        // 中间那个普通回合：清了槽，然后把自己的那次提议（SECOND_CALL_ID）停在 ASKING 上
+        when(modelFactory.create(any()))
+            .thenReturn(new ScriptedModel(n -> proposal(SECOND_CALL_ID, Map.of("age", 27))));
+        service().run(turnTask());
+        verify(pendingMapper, times(2)).insert(any(PendingConfirm.class));
+
+        // 用户回来点第一张卡：账本仍是那条 CALL_ID，而槽里的 ASKING 已经是另一条
+        clearInvocations(modelFactory);
+        when(pendingMapper.selectOne(any())).thenReturn(first);
+
+        assertThatThrownBy(() -> service().run(confirmTask(first.getId())))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("挂起的调用已不在这条会话的状态里")
+            .hasMessageContaining(CALL_ID);
+
+        // 拦在递信封之前：恢复回合一次模型都没起（前面那两回是开卡与顶卡那两个普通回合的）
+        verify(modelFactory, never()).create(any());
+    }
+
+    /**
+     * 一条回合同时挂两张卡、用户只点其中一张：这一轮重新停在"等表态"时不许把已经存在的那张卡再开一遍（I-3）。
+     *
+     * <p>框架事实（按 2.0.3 sources 复核过）：答掉一块之后，{@code applyConfirmResults} 把那块提成
+     * {@code ALLOWED}（{@code ReActAgent.java:1976-1984}），而 {@code acting(0)} 的
+     * {@code extractPendingToolCalls()} 里仍留着没被应答的那块（{@code :2718}、{@code :3892-3902}）；
+     * {@code actingStream} 只在 pending 为空时才 {@code runToolBatch}（{@code :2861-2864}），
+     * 于是回合重新停在 {@code PERMISSION_ASKING}，{@code handleAsking} 又把那块兄弟卡交回 {@code openCard}。
+     * 不兜住就是：同一个 {@code tool_call_id} 再插一次 ⇒ 撞 {@code uk_tool_call}（V3:30）⇒ 任务 FAILED，
+     * 用户这次点下去什么也没留下（再点也被 {@code ConfirmService#decide} 当终态忽略）。
+     *
+     * <p><b>本轮只做兜住，不是终态设计</b>："答一张卡是否该把整批挂起调用一起答掉"归控制器，
+     * 最终复核时定。所以这里同时钉住兜住之后仍然没解决的那一半——已批准那块照样没执行
+     * （{@code agentMapper.update} 一次都没发生）：账本写着 ALLOWED 而工具没跑，这条也留给那同一个决定。
+     */
+    @Test
+    void 一条回合挂两张卡时答一张不再重开同一张卡() {
+        when(agentMapper.selectOne(any())).thenReturn(agent(null));
+        List<PendingConfirm> rows = parkTwoCalls();
+        when(agentMapper.update(any(Agent.class), any())).thenReturn(1);
+        PendingConfirm answered = rowOf(rows, CALL_ID);
+        PendingConfirm sibling = rowOf(rows, SECOND_CALL_ID);
+        // 那块兄弟卡在账本里本来就有行（V3:30 的 uk_tool_call 保证同一次调用最多一行），真库上
+        // openCard 一问就问得到它。单测层只能把这一问具名地桩出来：递给 selectByToolCallId 的是不是
+        // 这次挂起那个 block 的 id，由 ConfirmCardTest 的复用用例钉；"这个参数落进 SQL 之后走的
+        // 确实是 tool_call_id 那一列"仍是真库那道账（MyBatis-Plus 延迟绑定，Task 5 / 8 / 9 同一面墙）。
+        when(pendingMapper.selectByToolCallId(SECOND_CALL_ID)).thenReturn(sibling);
+
+        runResume(answered, ConfirmStates.ALLOWED, new ScriptedModel(n -> text("这一轮不该被问到")));
+
+        // 账本只两行、卡片只两条：恢复回合重新挂起时既没新增行、也没新增卡
+        verify(pendingMapper, times(2)).insert(any(PendingConfirm.class));
+        verify(messageWriter, times(2)).append(eq(CONVERSATION), eq("AGENT"), eq(3L),
+            eq("AUTHORIZATION"), any(), any());
+        // 兜住的收场是"仍等用户表态"：不抛、也不写正文
+        verify(messageWriter, never()).append(eq(CONVERSATION), eq("AGENT"), eq(3L), eq("TEXT"), any(), any());
+        // 确实用那次挂起的调用 id 问过一句"这张卡开过没有"：第一回合开两张卡各问一句，
+        // 恢复回合只对那块兄弟卡再问一句——已经答掉的那块不再回到 openCard
+        verify(pendingMapper, times(2)).selectByToolCallId(SECOND_CALL_ID);
+        verify(pendingMapper, times(1)).selectByToolCallId(CALL_ID);
+        // 兜住不能是静默的：日志里要说得出"哪一行已经存在、所以没重开"
+        assertThat(logs.list).filteredOn(event -> event.getLevel() == Level.INFO)
+            .anySatisfy(event -> assertThat(event.getFormattedMessage())
+                .contains("卡片不重开").contains(SECOND_CALL_ID));
+        // 兜住没解决的半条（记账给最终复核的那个决定）：已批准那次调用照样没执行
+        verify(agentMapper, never()).update(any(Agent.class), any());
+    }
+
+    /**
+     * @param rows       {@link #parkTwoCalls()} 拿回来的两行
+     * @param toolCallId 要哪一次调用的那一行
+     * @return 账本里对应那次调用的行
+     */
+    private static PendingConfirm rowOf(List<PendingConfirm> rows, String toolCallId) {
+        return rows.stream().filter(r -> toolCallId.equals(r.getToolCallId())).findFirst().orElseThrow();
     }
 
     /**

@@ -23,6 +23,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolCallState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.tool.Toolkit;
 import lombok.RequiredArgsConstructor;
@@ -36,6 +37,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * 用户发完消息后，让 Agent 真的回一句：取历史 → 带着沙盒工具跑一轮 ReAct → 把回答写回同一个会话。
@@ -123,13 +125,16 @@ public class AgentReplyService implements AgentRunner {
      * 跑一轮：读档案 → 分两条路取本轮输入（普通回合读历史、CONFIRM 任务读账本）→ 跑 ReAct
      * → 把正文写回会话 → 任务边界停沙盒。
      *
-     * <p>两条路共用 {@link #drive}，区别只有两处（Task 9 分出来的）：
+     * <p>两条路共用 {@link #drive}，区别只有三处（Task 9 分出来的）：
      * <ul>
      *   <li><b>本轮输入是什么</b>：普通回合是 {@code HISTORY_LIMIT} 条 Mongo 历史；
      *       恢复回合只有 {@link ConfirmService#resumeInput} 那一条确认信封。</li>
      *   <li><b>清不清会话状态槽</b>：普通回合清，恢复回合<b>绝不清</b>——被挂起那次调用的
      *       {@code ToolUseBlock.state=ASKING} 就活在那段上下文里，清了框架就配不上对，
      *       用户点的那次同意永远送不回去（Task 3 的裁定）。</li>
+     *   <li><b>要不要先验一次挂起的调用还在不在</b>：只有恢复回合验
+     *       （{@link #requireAskingCallStillPending}），因为"被批准的那次调用悄悄没跑"这件事
+     *       只在这一条路上可能发生。</li>
      * </ul>
      *
      * <p>走 {@link ReActAgent} 而不是直接 {@code router.stream(messages, List.of(), null)}：
@@ -159,7 +164,8 @@ public class AgentReplyService implements AgentRunner {
      * 所以认挂起的那一段排在正文断言之前。
      *
      * @param task 已置 RUNNING 的任务行
-     * @throws IllegalStateException 智能体不存在或不属于该用户；CONFIRM 任务挂的那条账本不见了；
+     * @throws IllegalStateException 智能体不存在或不属于该用户；CONFIRM 任务挂的那条账本不见了、
+     *                               或它那次挂起的调用已经不在这条会话的状态里；
      *                               模型没有产出正文；或框架报了挂起却没给出挂起的调用
      */
     @Override
@@ -175,7 +181,7 @@ public class AgentReplyService implements AgentRunner {
             resume(task, agent);
             return;
         }
-        drive(task, agent, historyOf(task), false);
+        drive(task, agent, historyOf(task), false, null);
     }
 
     /**
@@ -202,7 +208,8 @@ public class AgentReplyService implements AgentRunner {
     }
 
     /**
-     * 恢复一次被挂起的调用：读账本 → 把表态变成第二次 {@code call()} 的输入 → 交回框架走完。
+     * 恢复一次被挂起的调用：读账本 → 确认那条挂起的调用还在状态里 → 把表态变成第二次
+     * {@code call()} 的输入 → 交回框架走完。
      *
      * <p>用的档案是 {@link #run} 现读的那一份，不是当初发卡片时那份：{@code PersonaTools} 的 expect_*
      * 比对照旧要拿现在的库值，卡片里的 proposed 只负责"要写成什么"。
@@ -210,29 +217,34 @@ public class AgentReplyService implements AgentRunner {
      * <p>确认位<b>只认</b> {@link ConfirmStates#ALLOWED}。{@code ConfirmService#decide} 只在认领成功时
      * 才入队（Task 8 的裁定），所以账面本来只会出现 ALLOWED 与 DENIED；这句不写成"不是 DENIED 就算同意"，
      * 因为那会把一张没人表过态的卡（回收器写的 EXPIRED）当成同意放行。
-     * DENIED 交给框架按拒绝走完，Agent 会回一句解释——<b>那一句就是本轮的产出</b>（spec §4.3 第二行），
+     * DENIED 也交给框架走完：它自己往上下文里补一条 DENIED 的工具结果，Agent 看着那句拒绝继续推理，
+     * <b>回的那一句解释就是本轮的产出</b>（复核者原话："DENIED 交给框架按拒绝走完"；spec §4.3 第二行）。
      * 不挂任何停止钩子：作废既然不入队，"作废的那一轮不该产生模型输出"这件事压根没有读者（addenda §1），
      * spec 原本要求的 {@code StopWhenAllDenied} 中间件因此被撤下，本类里没有那条分支，不是漏了。
      *
-     * <p><b>已知的口子（不在本任务范围，记账给 Task 10 / Task 11）</b>：这一条路假设 store 里那份
-     * ASKING 态还在。用户等卡期间又发了一条消息时，那个普通回合会把状态槽清掉（Task 3 的裁定：
-     * 挂起的调用随之失效），可他事后仍能点那张还没过期的卡——{@code decide} 认领得到 PENDING 行，
-     * 于是这条 CONFIRM 任务照旧入队。两种收场，实测各自跑过：
-     * <ul>
-     *   <li>中间那个回合<b>没</b>再挂起：上下文里既没有 ASKING 也没有待跑工具，框架走普通分支，
-     *       把那封只有元数据的信封当成一条空正文的 USER 消息追加进上下文再问模型
-     *       （{@code ReActAgent.java:1743-1749}）——工具一次都没跑，会话里却多一句与批准无关的话。
-     *       这一半是静默的，是要命的那半。</li>
-     *   <li>中间那个回合又挂起了一张新卡：框架按 id 配不上对，当场抛
-     *       {@code ConfirmResult references non-ASKING tool call ID}（{@code ReActAgent.java:1885-1889}），
-     *       任务落 FAILED。这一半至少是吵闹的。</li>
-     * </ul>
-     * 本层不猜修法（要判就得先读持久状态，那是框架的内部键），但要把现象记在这儿：
-     * 收口的位置在"入队前作废"那一侧，不是这里。
+     * <p><b>"{@code resume()} 永远见不到 EXPIRED"这句是靠别处的行为才成立的</b>：它只在
+     * Task 10 的 {@code expireStale} <b>不入队</b>的前提下才对（addenda §1 的裁定，本轮刚把计划与 spec
+     * 改成与它一致）。回收器哪天入队，这条立刻可达、而且会造出下面那个"响亮失败"的任务。
+     * 正因为这个前提在别的文件里，本层不把它当护栏——护栏是 {@link #requireAskingCallStillPending}
+     * 那一次状态读，它坏了会自己响。
+     *
+     * <p><b>这一条路原先的口子已经由检查堵住</b>（I-2，Task 9 报告 §3 探针 A/B 记的两种收场）：
+     * 用户等卡期间又发了一条消息时，那个普通回合会把状态槽清掉（Task 3 的裁定：挂起的调用随之失效），
+     * 而他事后仍能点那张还没作废的卡——{@code decide} 只看账本状态，认领得到 PENDING 行，
+     * CONFIRM 任务照旧入队。以前这里有两种收场：中间那个回合没再挂起时框架走普通分支，把只有元数据的
+     * 信封当成一条空正文的 USER 消息追加进上下文再问模型（{@code ReActAgent.java:1743-1749}）——
+     * 工具一次都没跑、账本写着 ALLOWED、会话里多一句用户没要的回复，三头都是静默的；
+     * 中间那个回合又挂起过新卡时框架按 id 配不上对，抛
+     * {@code ConfirmResult references non-ASKING tool call ID}（{@code ReActAgent.java:1885-1890}）。
+     * 现在两种都在递回框架<b>之前</b>被同一句 {@link IllegalStateException} 挡住，任务落 FAILED，
+     * 日志自己说清是哪一次调用不见了。
+     * <b>它挡的是这一层能看见的症状，不是根因</b>："每个普通回合入队点都要先作废"（{@code TaskTrigger.TIMER}
+     * / {@code WEBHOOK} 已经声明了却还没有入队点）仍然归 Task 10 收口。
      *
      * @param task  triggerType=CONFIRM 的任务
      * @param agent 当前档案
-     * @throws IllegalStateException 挂的那条记录不见了，或它不属于这个人
+     * @throws IllegalStateException 挂的那条记录不见了，或它不属于这个人，
+     *                               或它那次挂起的调用已经不在这条会话的状态里
      */
     private void resume(AgentTask task, Agent agent) {
         // 归属跟着读：本仓的口径是"归属是服务层做隔离用的内部条件，任何一条读写都要带着它"
@@ -254,7 +266,7 @@ public class AgentReplyService implements AgentRunner {
         boolean confirmed = ConfirmStates.ALLOWED.equals(row.getStatus());
         log.info("恢复挂起的调用 pending={} 工具={} 状态={} 确认={}",
             row.getId(), row.getToolName(), row.getStatus(), confirmed);
-        drive(task, agent, List.of(confirmService.resumeInput(row, confirmed)), true);
+        drive(task, agent, List.of(confirmService.resumeInput(row, confirmed)), true, row.getToolCallId());
     }
 
     /**
@@ -270,8 +282,12 @@ public class AgentReplyService implements AgentRunner {
      * @param agent      本轮开头读到的档案
      * @param input      递给框架的消息：普通回合是那 20 条历史，恢复回合只有确认信封一条
      * @param resumeTurn 是不是恢复回合——只有<b>不是</b>恢复回合时才清会话状态槽
+     * @param askingToolCallId 恢复回合要恢复的那次调用 id（{@link PendingConfirm#getToolCallId()}）：
+     *                       它让 {@link #requireAskingCallStillPending} 能在递信封给框架<b>之前</b>验一次；
+     *                       普通回合传 {@code null}，那一条检查整个跳过
      */
-    private void drive(AgentTask task, Agent agent, List<Msg> input, boolean resumeTurn) {
+    private void drive(AgentTask task, Agent agent, List<Msg> input, boolean resumeTurn,
+                       String askingToolCallId) {
         ModelRouter router = new ModelRouter(modelCatalog, modelFactory, callLogWriter,
             new CallContext(task.getUserId(), task.getAgentId(), task.getConversationId(), null, "AGENT_RUN"));
         Toolkit toolkit = toolFactory.forTask(agent,
@@ -307,11 +323,15 @@ public class AgentReplyService implements AgentRunner {
             // 条数随任务数单调增长。所以普通回合先清该键的状态：读回来是空的，Mongo 历史就是全部上下文，
             // 与换 store 之前"模型只看见最近 20 条"的口径一致。
             // 恢复回合**不许清**（resumeTurn 这个参数存在的唯一理由，Task 3 的裁定原文）：
-            // ToolUseBlock.state=ASKING 就活在这段 context 里（状态设在 :2856，恢复分支靠它 :1753-1757），
-            // 清了授权卡片就再也无法送达。
+            // ToolUseBlock.state=ASKING 就活在这段 context 里（状态设在 :2856，恢复分支靠它 :1751-1757），
+            // 清了授权卡片就再也无法送达。取而代之的是**先验一次它还在**（askingToolCallId 那条检查，
+            // I-2）——两件事都排在本 guard 之内、call 之前：Task 3 复核留下的那条要求说的就是"本轮任何
+            // 会抛的动作都不许绕过 finally 里那句停沙盒"，把检查放在 drive 之外等于又开一个漏沙盒的口子。
             // 两者不会撞车：uk_agent_running 保证同一 Agent 同时只有一个 RUNNING 任务，
             // 普通回合与恢复回合不可能在同一会话上重叠。
-            if (!resumeTurn) {
+            if (resumeTurn) {
+                requireAskingCallStillPending(task, askingToolCallId);
+            } else {
                 stateStore.delete(String.valueOf(task.getUserId()), task.getConversationId());
             }
 
@@ -343,6 +363,47 @@ public class AgentReplyService implements AgentRunner {
     }
 
     /**
+     * 恢复回合的前置检查：账本里那次挂起的调用必须还在这条会话的持久状态里，并且仍是
+     * {@link ToolCallState#ASKING}。
+     *
+     * <p>为什么这一句必须是<b>一条会响的检查</b>而不是注释（I-2）：把确认信封递给框架之后，
+     * "上下文里还留着那条 ASKING 调用"就不再是任何人的前提，而是框架某一条分支的入口条件
+     * （{@code ReActAgent.java:1743-1749} 与 {@code :1751-1757} 的岔口）。它不成立时两种收场都坏：
+     * 上下文里没有 ASKING 也没有待跑工具时，框架走普通分支，把那封只有元数据的信封当成一条
+     * <b>空正文的 USER 消息</b>追加进上下文再问模型——被批准的调用一次都没跑、账本写着 ALLOWED、
+     * 会话里多一句用户没要的话；槽里换成了别的 ASKING 时，框架按 id 配不上对，抛
+     * {@code ConfirmResult references non-ASKING tool call ID}（{@code ReActAgent.java:1885-1890}）。
+     * 前者最坏：三个信号全是静默的。检查放在这里、放在框架之前，两种都收敛成同一句失败。
+     *
+     * <p>它防的是<b>症状</b>，不是根因。真正会让挂起态消失的是"卡片还 PENDING 时又来了一个普通回合"
+     * （Task 3 的裁定：那个回合清状态槽，挂起的调用随之失效）——收口的位置在"每个入队点入队前先作废"
+     * 那一侧，归 Task 10。本层不知道入队那一步，而 {@code TaskTrigger.TIMER} / {@code WEBHOOK}
+     * 已经声明了却还没有入队点：一条寄在别的文件某一行调用位置上的保证，这里不收。
+     *
+     * <p>读的是本仓已经在用的公开口子 {@link AgentStateStore#getVersioned}（三个坐标与框架写的、
+     * spy store 那组断言钉的是同一套：userId 取字符串、sessionId 就是会话 id、状态项名
+     * {@code agent_state}），不解析 {@code agentscope_sessions.state_data} 那种框架自有键。
+     * 这一次读只在恢复回合发生，代价是一格按主键的读，与它挡掉的那句幽灵回复比不值一提。
+     *
+     * @param task       当前任务（提供 store 的两个坐标）
+     * @param toolCallId 账本里那次挂起的调用 id；它不在状态里（含状态槽整个不见）时同样按"不在"算
+     * @throws IllegalStateException 持久状态里没有这条 ASKING 调用
+     */
+    private void requireAskingCallStillPending(AgentTask task, String toolCallId) {
+        AgentState persisted = stateStore.getVersioned(String.valueOf(task.getUserId()),
+            task.getConversationId(), "agent_state", AgentState.class).value();
+        List<Msg> context = persisted == null ? List.of() : persisted.getContext();
+        boolean stillAsking = context.stream()
+            .flatMap(msg -> msg.getContentBlocks(ToolUseBlock.class).stream())
+            .anyMatch(block -> block.getState() == ToolCallState.ASKING
+                && Objects.equals(toolCallId, block.getId()));
+        if (!stillAsking) {
+            // 文案要能自己说清"什么不见了"：TaskPoller 落 FAILED 时日志里只有这一句是线索
+            throw new IllegalStateException("挂起的调用已不在这条会话的状态里：id=" + toolCallId);
+        }
+    }
+
+    /**
      * 认这一轮是不是停在"等用户点头"上；是就把每个挂起的调用交给 {@link ConfirmService} 落成卡片。
      *
      * <p>发卡片前先<b>重读一次档案</b>：恢复回合正好会撞上旧值过期——批准 ⇒ {@code PersonaTools} 真写了
@@ -351,6 +412,16 @@ public class AgentReplyService implements AgentRunner {
      * {@code @param agent} 上的验收条件）。读不到（档案被删）就退回手上那一份并在日志里说清：
      * 欠着用户的卡片不能因为读不到旧值就发不出去。多出来的这一次 select 只在挂起回合发生，
      * 卡片是稀有事件，值这个钱。
+     *
+     * <p><b>"每一个 ASKING 块开一张卡"这条循环是 I-3 的现场</b>：一条回合同时挂两块、用户只点了其中
+     * 一块时，框架把没被应答的那块重新停在 ASKING 上再交回这里（{@code extractPendingToolCalls()}
+     * 仍留着它，{@code ReActAgent.java:2718}、{@code :3892-3902}；而 {@code actingStream} 只在
+     * pending 为空时才 {@code runToolBatch}，{@code :2861-2864}——所以连已批准那一块也没跑）。
+     * 这里于是会对<b>已经有账本行</b>的那次调用再调一次 {@code openCard}：兜住的动作在
+     * {@link ConfirmService#openCard} 那一侧（按 tool_call_id 复用已有行，不重插、不重发卡片），
+     * 本轮的收场仍是"等用户表态"。<b>这是兜住，不是终态设计</b>："答一张卡是否该把整批挂起调用
+     * 一起答掉"（以及被批准那一块为什么这一轮仍然没执行）是控制器留给最终复核的多卡语义决定，
+     * 不在这里顺手改。
      *
      * @param task  当前任务
      * @param agent 本轮开头读到的档案（重读失败时兜底用它）
