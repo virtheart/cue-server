@@ -31,22 +31,38 @@ public interface PendingConfirmMapper extends BaseMapper<PendingConfirm> {
     int toTerminal(@Param("id") Long id, @Param("to") String to, @Param("at") LocalDateTime at);
 
     /**
-     * 按框架那次调用的 id 问一句"这张卡是不是已经开过"。
+     * 按框架那次调用的 id 问一句"这张卡是不是已经开过"，<b>且只问这个人名下的那一行</b>。
+     *
+     * <p>{@code AND user_id = #{userId}} 是<b>契约的一半，不是可选的收窄</b>：{@code tool_call_id}
+     * 由模型供应商发号而不是本系统生成，同一个模型在不同会话里复用同一个 id 完全可能。不带归属去问，
+     * 用户 B 那一轮挂起的块就会命中用户 A 的行：B 既拿不到新账本行也拿不到卡片（回合停在"仍等表态"），
+     * 而他后来点的那张卡在 {@code ConfirmService#decide} 里 404——查得到的那条装着 A 的参数。
+     * 本仓的口径一直是"归属是服务层做隔离用的内部条件，任何一条读写都要带着它"，
+     * 同表的另外两条读（{@code ConfirmService#decide}、{@code AgentReplyService#resume}）都带着。
+     *
+     * <p>带上它之后，撞号的收场从"静默借别人那一行"换成响亮的那一种：这一问问不出来 ⇒
+     * {@code ConfirmService#openCard} 按本轮归属<b>新开一行</b>，而 {@code uk_tool_call}
+     * 是<b>全局</b>裸唯一键（V3:30），那一次 insert 在真库上撞键、任务落 FAILED。
+     * 要把"跨租户撞号也开得出卡"改成可能的形状，得先动那条唯一键的语义（V3 已冻结，不归本层）。
      *
      * <p>为什么不写成 {@code selectOne(lambdaQuery().eq(getToolCallId, …))}：这一问与
      * {@code AgentReplyService#resume} 那一问（按 id + userId 读账本）在单测层共用同一个
      * {@code selectOne(any())} 桩，Mockito 看不出 wrapper 里的条件（MyBatis-Plus 延迟绑定，
      * Task 5 / Task 8 撞的是同一面墙），于是"按什么键问"这件事一条断言都钉不住。
-     * 分开一个方法名之后，测试能钉住<b>递给它的就是这次调用的 id</b>（换个参数就红）；
-     * 至于那个参数落进 SQL 之后走的是 {@code tool_call_id} 那一列，仍然是真库那道账（Task 11）。
+     * 分开一个方法名之后，测试能钉住<b>递出去的就是这次调用的 id 加本轮的归属人</b>
+     * （换任一个参数就红，见 {@code ConfirmCardTest}）；至于这两个参数落进 SQL 之后走的是不是
+     * {@code tool_call_id} 与 {@code user_id} 那两列，仍然是真库那道账（Task 11）。
      *
      * <p>{@code deleted = 0} 必须自己写：裸 {@code @Select} 绕过了 MyBatis-Plus 的逻辑删除注入
-     * （与 {@link #toTerminal} 同一个道理）。本仓从不对这张表 deleteById（V3 的 {@code uk_tool_call}
+     * （与 {@link #toTerminal} 同一个道理）。本仓从不对这张表 deleteById（{@code uk_tool_call}
      * 是裸唯一键，标删后再插同一个 tool_call_id 会直接撞键），作废一律走 status。
      *
      * @param toolCallId 框架的 {@code ToolUseBlock.id}，即 {@code uk_tool_call} 那一列
-     * @return 已经为这次调用落过账的那一行；没落过时返回 {@code null}
+     * @param userId     本轮任务的归属人；只有他名下的行才答得出来
+     * @return 已经为<b>这个人</b>的这次调用落过账的那一行；没落过时返回 {@code null}
+     *         （含"id 确实存在、但在别人账上"那种撞号）
      */
-    @Select("SELECT * FROM cue_pending_confirm WHERE tool_call_id = #{toolCallId} AND deleted = 0 LIMIT 1")
-    PendingConfirm selectByToolCallId(@Param("toolCallId") String toolCallId);
+    @Select("SELECT * FROM cue_pending_confirm WHERE tool_call_id = #{toolCallId} AND user_id = #{userId} "
+        + "AND deleted = 0 LIMIT 1")
+    PendingConfirm selectByToolCallId(@Param("toolCallId") String toolCallId, @Param("userId") Long userId);
 }

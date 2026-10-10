@@ -12,6 +12,7 @@ import io.agentscope.core.message.ToolUseBlock;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
 import java.time.LocalDateTime;
@@ -237,9 +238,15 @@ class ConfirmCardTest {
         LocalDateTime after = LocalDateTime.now();
 
         // 顺序本身：先问"这张卡开过没有" → 插入 → 发消息 → 回填。把 insert 挪到 append 之后，
-        // 或把那一问撤掉（那就等于放任同一次调用再插一次撞 uk_tool_call），这一条就红
+        // 或把那一问撤掉（那就等于放任同一次调用再插一次撞 uk_tool_call），这一条就红。
+        // 那一问的<b>两个参数各捕获一次</b>：只比方法名的话，"递给它的归属是谁"这一半没人钉，
+        // 而 tool_call_id 是模型侧发的号——少了归属，这一问会答出别人账上那一行。
         InOrder ordered = inOrder(mapper, writer);
-        ordered.verify(mapper).selectByToolCallId("call-9");
+        ArgumentCaptor<String> askedCallId = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<Long> askedUserId = ArgumentCaptor.forClass(Long.class);
+        ordered.verify(mapper).selectByToolCallId(askedCallId.capture(), askedUserId.capture());
+        assertThat(askedCallId.getValue()).isEqualTo("call-9");
+        assertThat(askedUserId.getValue()).as("复用查找带着本轮任务的归属人").isEqualTo(7L);
         ordered.verify(mapper).insert(any(PendingConfirm.class));
         // 交给 insert 的那一瞬 message_id 必须是空串而不是 null：V3 那一列 NOT NULL 且没有默认值，
         // 而 MyBatis-Plus 把 null 字段整个从 INSERT 里省掉（yaml 的 db-config 没有 insert-strategy
@@ -277,10 +284,11 @@ class ConfirmCardTest {
      * {@code uk_tool_call}（V3:30），照原样再插一次就是 {@code DuplicateKey} ⇒ 任务 FAILED ⇒
      * 用户这次点下去什么也没留下。
      *
-     * <p>这一条同时钉住<b>问出去的就是这次调用的 id</b>：桩按 {@code "call-12"} 具名作答，
-     * 传错参数（传工具名、传会话 id、传 null）就一律问不到那行，于是又走回插行的路而红。
-     * 至于"id 落进 SQL 之后走的是不是 {@code tool_call_id} 那一列"，本层钉不住
-     * （MyBatis-Plus 延迟绑定，Task 5 / 8 / 9 同一面墙），归 Task 11 的真库断言。
+     * <p>这一条同时钉住<b>问出去的就是这次调用的 id 加本轮的归属人</b>：桩按 {@code ("call-12", 7L)}
+     * 具名作答，传错参数（传工具名、传会话 id、传 null、传档案的归属人）就一律问不到那行，
+     * 于是又走回插行的路而红。撞号那一半另有一条用例（{@code 同一个调用id落在别人账上时…}）。
+     * 至于"这两个参数落进 SQL 之后走的是不是 {@code tool_call_id} 与 {@code user_id} 那两列"，
+     * 本层钉不住（MyBatis-Plus 延迟绑定，Task 5 / 8 / 9 同一面墙），归 Task 11 的真库断言。
      */
     @Test
     void 同一次调用已经有行时复用那一行而不重开卡片() {
@@ -294,7 +302,7 @@ class ConfirmCardTest {
         existing.setToolCallId("call-12");
         existing.setStatus(ConfirmStates.PENDING);
         existing.setMessageId("");
-        when(mapper.selectByToolCallId("call-12")).thenReturn(existing);
+        when(mapper.selectByToolCallId("call-12", 7L)).thenReturn(existing);
 
         PendingConfirm row = new ConfirmService(mapper, writer, mock(TaskQueue.class))
             .openCard(task(), agent(), new ToolUseBlock("call-12", AgentPermissions.PERSONA_TOOL,
@@ -302,6 +310,101 @@ class ConfirmCardTest {
 
         // 交给用户的就是账本里那一行本身（不是新造的一份，也不许顺手改它的状态）
         assertThat(row).isSameAs(existing);
+        verify(mapper, never()).insert(any(PendingConfirm.class));
+        verify(mapper, never()).updateById(any(PendingConfirm.class));
+        verify(writer, never()).append(any(), any(), any(), any(), any(), any());
+    }
+
+    /**
+     * 同一个 {@code tool_call_id} 已经落在<b>别人</b>账上时，那一行不许成为本轮的卡片：按本轮归属去问
+     * 问不出来，就照"没有行"处理——新开一行，新行的 {@code user_id} 是本轮任务的。
+     *
+     * <p>为什么这条必须存在（上一轮给 {@code openCard} 加复用查找时带进来的那条 Important）：
+     * {@code tool_call_id} 是模型供应商发的号，
+     * 不是本系统生成的，同一个模型在两个用户的会话里给出同一个 id 完全可能。复用那一问若不带归属，
+     * 用户 B 那一轮挂起的块会命中用户 A 的行：B 既没有新账本行也没有卡片（回合停在"仍等表态"），
+     * 而他后来点的那张卡在 {@code ConfirmService#decide} 里 404，能查到的那条装的还是 A 的参数。
+     *
+     * <p>桩是<b>按两个参数分别作答</b>的，所以它是判别子：递给归属的是档案的 {@code userId}（这里 99）
+     * 就会拿到别人那一行并走复用的路，递本轮任务的 {@code userId}（7）才问不出东西。
+     * "这两个参数进 SQL 之后走的确实是 {@code tool_call_id} 与 {@code user_id} 那两列"本层仍然钉不住
+     * （mock 压根不渲染 SQL，MyBatis-Plus 延迟绑定那一面墙的第四次），归 Task 11 的真库断言。
+     *
+     * <p>新开那一行在真库上会撞 {@code uk_tool_call}（V3:30 是<b>全局</b>裸唯一键）⇒ 任务响亮地 FAILED。
+     * 这是有意的换法：静默借用别人的行换成一次看得见失败，跨租户撞号要开得出卡得先改那条键的语义，
+     * 而归因在控制器的账上（见 {@code PendingConfirmMapper#selectByToolCallId} 的 javadoc）。
+     */
+    @Test
+    void 同一个调用id落在别人账上时按本轮归属新开一行() {
+        PendingConfirmMapper mapper = mock(PendingConfirmMapper.class);
+        MessageWriter writer = mock(MessageWriter.class);
+        when(writer.append(any(), any(), any(), any(), any(), any()))
+            .thenReturn(new Document("_id", new ObjectId()));
+        PendingConfirm foreign = new PendingConfirm();
+        foreign.setId(77L);
+        foreign.setUserId(99L);
+        foreign.setToolCallId("call-13");
+        foreign.setStatus(ConfirmStates.PENDING);
+        foreign.setMessageId("507f1f77bcf86cd799439011");
+        when(mapper.selectByToolCallId("call-13", 99L)).thenReturn(foreign);
+        when(mapper.selectByToolCallId("call-13", 7L)).thenReturn(null);
+
+        // 档案的归属人刻意与任务的归属人不同：写成同一个值，这条就退化成"传没传第二个参数"
+        Agent foreignOwned = agent();
+        foreignOwned.setUserId(99L);
+        PendingConfirm row = new ConfirmService(mapper, writer, mock(TaskQueue.class))
+            .openCard(task(), foreignOwned, new ToolUseBlock("call-13", AgentPermissions.PERSONA_TOOL,
+                Map.of("age", 26)));
+
+        ArgumentCaptor<String> askedCallId = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<Long> askedUserId = ArgumentCaptor.forClass(Long.class);
+        verify(mapper).selectByToolCallId(askedCallId.capture(), askedUserId.capture());
+        assertThat(askedCallId.getValue()).isEqualTo("call-13");
+        assertThat(askedUserId.getValue()).as("递给复用查找的归属是本轮任务的人").isEqualTo(7L);
+
+        ArgumentCaptor<PendingConfirm> inserted = ArgumentCaptor.forClass(PendingConfirm.class);
+        verify(mapper).insert(inserted.capture());
+        assertThat(inserted.getValue()).isSameAs(row);
+        assertThat(row.getUserId()).isEqualTo(7L);
+        assertThat(row.getToolCallId()).isEqualTo("call-13");
+        // 新开就是真的新开：卡片照发，别人那一行一次都不许被读出来当成本轮的卡。
+        // 回填 messageId 那一步归 先落账本再发卡片并回填messageId 那条钉，这里只认它没替别人那一行动过手
+        verify(writer).append(eq(CONVERSATION), eq("AGENT"), eq(1L), eq("AUTHORIZATION"), anyString(),
+            eq("FINAL"));
+        ArgumentCaptor<PendingConfirm> backfilled = ArgumentCaptor.forClass(PendingConfirm.class);
+        verify(mapper).updateById(backfilled.capture());
+        assertThat(backfilled.getValue()).isSameAs(row);
+        assertThat(row.getToolCallId()).isEqualTo("call-13");
+    }
+
+    /**
+     * 已经有行时<b>复用不看它的状态</b>：终态行（这里是回收器写的 EXPIRED）同样原样返回——
+     * 既不新开一行，也不再发一张卡。
+     *
+     * <p>这条钉的是<b>当前的选择</b>，不是说它是最优解。矛盾态（回收器已把这条标成 EXPIRED，而上下文里
+     * 还挂着这个块）下的收场因此是确定的：卡片不重开、也不新开，用户点不动（{@code decide} 认它是终态），
+     * 这一轮停在"仍等表态"。改这个选择要先定"答一张卡是否该把整批挂起调用一起答掉"那条批量语义，
+     * 那条决定归控制器（{@code ConfirmService#openCard} 的 javadoc 记着同一件事）。
+     */
+    @Test
+    void 已有行是终态时同样复用既不重开也不新开() {
+        PendingConfirmMapper mapper = mock(PendingConfirmMapper.class);
+        MessageWriter writer = mock(MessageWriter.class);
+        when(writer.append(any(), any(), any(), any(), any(), any()))
+            .thenReturn(new Document("_id", new ObjectId()));
+        PendingConfirm expired = new PendingConfirm();
+        expired.setId(43L);
+        expired.setUserId(7L);
+        expired.setToolCallId("call-14");
+        expired.setStatus(ConfirmStates.EXPIRED);
+        expired.setMessageId("507f1f77bcf86cd799439012");
+        when(mapper.selectByToolCallId("call-14", 7L)).thenReturn(expired);
+
+        PendingConfirm row = new ConfirmService(mapper, writer, mock(TaskQueue.class))
+            .openCard(task(), agent(), new ToolUseBlock("call-14", AgentPermissions.PERSONA_TOOL,
+                Map.of("age", 26)));
+
+        assertThat(row).isSameAs(expired);
         verify(mapper, never()).insert(any(PendingConfirm.class));
         verify(mapper, never()).updateById(any(PendingConfirm.class));
         verify(writer, never()).append(any(), any(), any(), any(), any(), any());

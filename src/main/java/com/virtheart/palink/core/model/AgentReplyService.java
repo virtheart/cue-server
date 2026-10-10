@@ -363,8 +363,8 @@ public class AgentReplyService implements AgentRunner {
     }
 
     /**
-     * 恢复回合的前置检查：账本里那次挂起的调用必须还在这条会话的持久状态里，并且仍是
-     * {@link ToolCallState#ASKING}。
+     * 恢复回合的前置检查（<b>粗筛</b>）：账本里那次挂起的调用还得在这条会话的持久状态里被认成挂起态，
+     * 即 {@code context} 里存在一条 {@link ToolCallState#ASKING} 的同 id 块。
      *
      * <p>为什么这一句必须是<b>一条会响的检查</b>而不是注释（I-2）：把确认信封递给框架之后，
      * "上下文里还留着那条 ASKING 调用"就不再是任何人的前提，而是框架某一条分支的入口条件
@@ -373,7 +373,21 @@ public class AgentReplyService implements AgentRunner {
      * <b>空正文的 USER 消息</b>追加进上下文再问模型——被批准的调用一次都没跑、账本写着 ALLOWED、
      * 会话里多一句用户没要的话；槽里换成了别的 ASKING 时，框架按 id 配不上对，抛
      * {@code ConfirmResult references non-ASKING tool call ID}（{@code ReActAgent.java:1885-1890}）。
-     * 前者最坏：三个信号全是静默的。检查放在这里、放在框架之前，两种都收敛成同一句失败。
+     * 前者最坏：三个信号全是静默的。检查放在这里、放在框架之前，<b>这两种</b>收场都收敛成同一句失败。
+     *
+     * <p><b>但它挡得住的只有那两种，判据与框架那条门并不重合</b>：别把它当等价物。
+     * 这里问的是"上下文里<b>任何位置</b>有没有一条这个 id 的 ASKING 块"（整段 context 全扫），
+     * 而框架真正的门窄两个轴向——{@code askingToolCalls()} 只看<b>最后一条 assistant 消息</b>
+     * （{@code ReActAgent.java:3954-3966}），{@code getPendingToolUseIds()} 还要求那块<b>尚没有对应的
+     * {@code ToolResultBlock}</b>（{@code :2158-2173}）。于是有一种形状过得了本粗筛、却正好落回
+     * 它本要挡的那句幽灵回复：<b>同一条调用被恢复第二次</b>。被拒绝的确认只往上下文里补一条 DENIED
+     * 结果、把那块的状态留在 ASKING（{@code applyConfirmResults}，{@code :1990-1999}），
+     * 第二次恢复时那个 id 已经没有"待跑"资格了 ⇒ {@code :1743-1749} 走普通分支。
+     * 今天这条形状不可达，而兜住它的<b>不是这里</b>，是别的文件里那道闸：{@code ConfirmService#decide}
+     * 靠 {@link PendingConfirmMapper#toTerminal} 认领，终态行认领不到 ⇒ 第二次表态压根入不了队
+     * （普通回合清槽也会让 ASKING 整体消失）。
+     * 本层<b>刻意不把谓词收窄成框架那两个轴</b>——那等于把框架的内部结构抄进我们的代码，
+     * 它一升级就烂；粗筛该负的责任就是说清自己挡得住什么、剩下的那一格由谁挡。
      *
      * <p>它防的是<b>症状</b>，不是根因。真正会让挂起态消失的是"卡片还 PENDING 时又来了一个普通回合"
      * （Task 3 的裁定：那个回合清状态槽，挂起的调用随之失效）——收口的位置在"每个入队点入队前先作废"
@@ -387,7 +401,10 @@ public class AgentReplyService implements AgentRunner {
      *
      * @param task       当前任务（提供 store 的两个坐标）
      * @param toolCallId 账本里那次挂起的调用 id；它不在状态里（含状态槽整个不见）时同样按"不在"算
-     * @throws IllegalStateException 持久状态里没有这条 ASKING 调用
+     * @throws IllegalStateException 粗筛认定这条调用不在挂起集合里（状态槽整个不见、或槽里换成别的 id）；
+     *                               它<b>不等于</b>框架那条门的判据——同一调用的二次恢复能过这里，
+     *                               那一格由 {@code ConfirmService#decide} 的
+     *                               {@link PendingConfirmMapper#toTerminal} 挡
      */
     private void requireAskingCallStillPending(AgentTask task, String toolCallId) {
         AgentState persisted = stateStore.getVersioned(String.valueOf(task.getUserId()),

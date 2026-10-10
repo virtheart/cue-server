@@ -805,9 +805,10 @@ class AgentReplyResumeTest {
         PendingConfirm sibling = rowOf(rows, SECOND_CALL_ID);
         // 那块兄弟卡在账本里本来就有行（V3:30 的 uk_tool_call 保证同一次调用最多一行），真库上
         // openCard 一问就问得到它。单测层只能把这一问具名地桩出来：递给 selectByToolCallId 的是不是
-        // 这次挂起那个 block 的 id，由 ConfirmCardTest 的复用用例钉；"这个参数落进 SQL 之后走的
-        // 确实是 tool_call_id 那一列"仍是真库那道账（MyBatis-Plus 延迟绑定，Task 5 / 8 / 9 同一面墙）。
-        when(pendingMapper.selectByToolCallId(SECOND_CALL_ID)).thenReturn(sibling);
+        // <b>这次挂起那个 block 的 id 加本轮任务的归属人</b>（1L，见 turnTask()），由 ConfirmCardTest 的
+        // 复用与撞号两条用例钉；"这两个参数落进 SQL 之后走的确实是 tool_call_id 与 user_id 那两列"
+        // 仍是真库那道账（MyBatis-Plus 延迟绑定，Task 5 / 8 / 9 同一面墙）。
+        when(pendingMapper.selectByToolCallId(SECOND_CALL_ID, 1L)).thenReturn(sibling);
 
         runResume(answered, ConfirmStates.ALLOWED, new ScriptedModel(n -> text("这一轮不该被问到")));
 
@@ -819,8 +820,8 @@ class AgentReplyResumeTest {
         verify(messageWriter, never()).append(eq(CONVERSATION), eq("AGENT"), eq(3L), eq("TEXT"), any(), any());
         // 确实用那次挂起的调用 id 问过一句"这张卡开过没有"：第一回合开两张卡各问一句，
         // 恢复回合只对那块兄弟卡再问一句——已经答掉的那块不再回到 openCard
-        verify(pendingMapper, times(2)).selectByToolCallId(SECOND_CALL_ID);
-        verify(pendingMapper, times(1)).selectByToolCallId(CALL_ID);
+        verify(pendingMapper, times(2)).selectByToolCallId(SECOND_CALL_ID, 1L);
+        verify(pendingMapper, times(1)).selectByToolCallId(CALL_ID, 1L);
         // 兜住不能是静默的：日志里要说得出"哪一行已经存在、所以没重开"
         assertThat(logs.list).filteredOn(event -> event.getLevel() == Level.INFO)
             .anySatisfy(event -> assertThat(event.getFormattedMessage())

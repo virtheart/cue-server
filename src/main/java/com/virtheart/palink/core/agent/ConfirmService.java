@@ -113,14 +113,23 @@ public class ConfirmService {
      * 两种行的状态都是 PENDING，最终由 Task 10 的回收器按 {@code expires_at} 作废——作废路径
      * 本来就是为它们存在的，多删一次反而要把它们抹掉。
      *
-     * <p><b>同一次调用已经有行时复用那一行</b>（{@code tool_call_id} 上是裸唯一键
-     * {@code uk_tool_call}，V3:30）：一条回合同时挂两块、用户只点了其中一块时，框架会把没被应答的
+     * <p><b>同一次调用已经有行时复用那一行</b>（那一问按 {@code (tool_call_id, user_id)} 两个坐标去问，
+     * 归属少了它就会借到<b>别人</b>账上同 id 的那一行——{@code tool_call_id} 是模型侧发的号，理由与后果
+     * 写在 {@link PendingConfirmMapper#selectByToolCallId} 上；同一次调用在 {@code uk_tool_call} 上最多
+     * 一行，V3:30）：一条回合同时挂两块、用户只点了其中一块时，框架会把没被应答的
      * 那块重新停在 ASKING 上再交回 {@code AgentReplyService#handleAsking}（见那里的注释），
      * 于是同一张卡会被再开一次。不兜住就是 {@code DuplicateKey} ⇒ 任务 FAILED ⇒ 用户这次点下去
      * 什么也没留下（再点也被 {@link #decide} 当终态忽略）。兜住之后这一轮收在"仍等用户表态"：
      * 不新增行、不新增卡、不抛。
      * <b>这是兜住，不是终态设计</b>——"答一张卡是否该把整批挂起调用一起答掉"（以及被批准那一块
      * 为什么在这一轮仍然没执行）归控制器的多卡语义决定，随那条决定一起写进 spec。
+     *
+     * <p><b>复用不看那一行的状态</b>，这是钉住的选择（{@code ConfirmCardTest#已有行是终态时同样复用…}），
+     * 不是漏掉的分支：终态行（ALLOWED / DENIED / 回收器写的 EXPIRED）同样原样返回，所以
+     * "回收器已把这条标成 EXPIRED 而上下文里还挂着这个块"这种矛盾态下的收场是确定的——
+     * <b>卡片既不重开也不新开</b>，这一轮停在"仍等表态"而用户点不动（{@link #decide} 认它是终态）。
+     * 要改这一条得先定上面那句批量语义：一行该不该代表整批、终态行该不该被重新打开，
+     * 都在同一个决定里，归控制器与最终复核。
      *
      * @param task  当前任务（提供 conversationId / agentId / userId）
      * @param agent 当前档案，且必须是<b>已反映本轮已生效的 persona 写入</b>的那一行：恢复回合
@@ -132,10 +141,12 @@ public class ConfirmService {
      * @return 账本行：这次新落成的那一条，或这次调用<b>已经有</b>的那一条（原样返回，不改它任何一列）
      */
     public PendingConfirm openCard(AgentTask task, Agent agent, ToolUseBlock block) {
-        // 先问"这张卡是不是已经开过"，再决定插不插：递给它的就是 block 的 id，
-        // 而那一列上有 uk_tool_call——同一次调用最多一行，所以这一问最多回一条（复用查找的键
-        // 为什么写成具名方法而不是 wrapper，见 PendingConfirmMapper#selectByToolCallId 的注释）。
-        PendingConfirm existing = pendingMapper.selectByToolCallId(block.getId());
+        // 先问"这张卡是不是已经开过"，再决定插不插：递给它的两个参数是 block 的 id <b>和本轮任务的归属人</b>。
+        // 第二个参数不是保险丝而是必需的一半：tool_call_id 由模型供应商发号，同一个 id 落在两个用户名下
+        // 是可能的事，只按 id 问会让本轮借到别人那一行（不新开、不发卡，用户后来点自己的卡又是 404）。
+        // 归属 + tool_call_id 才是那一列上 uk_tool_call 的形状，所以这一问最多回一条（复用查找的键为什么
+        // 写成具名方法而不是 wrapper，见 PendingConfirmMapper#selectByToolCallId 的注释）。
+        PendingConfirm existing = pendingMapper.selectByToolCallId(block.getId(), task.getUserId());
         if (existing != null) {
             // INFO 而不是 WARN：这是兜住路径的正常收场（仍等用户表态），不是运维要处理的事
             log.info("这次调用已经有账本行，卡片不重开：pending={} tool_call_id={} 状态={}",
