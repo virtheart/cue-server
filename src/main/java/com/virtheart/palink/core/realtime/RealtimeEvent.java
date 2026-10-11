@@ -54,7 +54,7 @@ public record RealtimeEvent(String type, Map<String, Object> data) {
      * @param seq            该消息在会话内的序号
      * @param agentId        归属 Agent
      * @param senderType     USER / AGENT / SYSTEM
-     * @param type           消息类型（TEXT/IMAGE/FILE/ORDER）
+     * @param type           消息类型（TEXT/IMAGE/FILE/ORDER/AUTHORIZATION）
      * @param digest         列表摘要（与 ConversationVO.lastDigest 同一份）
      * @param lastMessageAt  事件发生时刻，epoch 毫秒
      * @return 事件

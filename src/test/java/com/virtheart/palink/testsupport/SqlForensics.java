@@ -313,8 +313,12 @@ public final class SqlForensics {
          * 一条语句在它被 prepare 的那一刻的形状。
          *
          * @param sql             渲染后的语句（带 {@code ?}），不是日志行
-         * @param parameterValues 按 {@code ?} 的顺序折成 {@code 值(类型简名)} 的参数表；这一格取不到时是
-         *                        {@code <无对应属性:xxx>}，不静默折成 null——"取不到"与"值是 null"是两件事
+         * @param parameterValues 按 {@code ?} 的顺序折成 {@code 值(类型简名)} 的参数表。属性路径取不到时
+         *                        <b>不</b>报"取不到"——本类 {@code parameterValues} 最后那条 {@code else}
+         *                        是按单参数方法写的，会把整包 {@code parameterObject} 当值打出来；真为 null
+         *                        的那格打 {@code NULL}。所以"缺属性"与"值是 null"在这一格里塌成同一个串，
+         *                        要分辨只能看它是不是整包对象（钉参数落列的用例因此逐位 {@code containsExactly}
+         *                        比，不靠这段文字自己报警）
          */
         public record Recorded(String sql, List<String> parameterValues) {
 

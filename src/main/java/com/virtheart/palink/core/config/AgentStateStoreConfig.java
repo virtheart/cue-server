@@ -15,7 +15,10 @@ import javax.sql.DataSource;
  *
  * <p>为什么不能像之前那样每轮 new 一个内存实现：授权门挂起时框架把 {@code ToolUseBlock.state=ASKING}
  * （设在 {@code ReActAgent.java:2856}）连同整段上下文经 {@code saveStateToSession}（{@code :475-497}）
- * 写进 store 的 {@code agent_state} 键（{@code :544}），本次 {@code call()} 就结束了——用户几分钟后点"同意"，
+ * 写进 store 的 {@code agent_state} 键——落笔的是 {@code :536} 那次 CAS：MySQL 实现
+ * {@code supportsVersioning()} 为 true（{@code MysqlAgentStateStore.java:352-354}）且每轮开头 load 过版本，
+ * 所以走 {@code :557} 的 {@code saveIfVersion}，不是 {@code :544} 那条裸 {@code save}（那条只在 store 不支持
+ * 版本、或本轮没 load 出版本时才走）。本次 {@code call()} 就结束了——用户几分钟后点"同意"，
  * 恢复的是**另一个任务、另一个 Agent 实例**，它读回这段上下文才走得了 {@code :1753-1757} 那条恢复分支。
  * 内存实现活不到那时候。
  *

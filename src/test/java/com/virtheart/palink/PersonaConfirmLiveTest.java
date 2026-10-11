@@ -127,7 +127,7 @@ import static org.mockito.Mockito.when;
  * {@code @TableLogic}，走 mapper 只留下 {@code deleted=1} 的残行并把 {@code uk_tool_call} 永久占住，
  * 所以两张表都走裸 JDBC），外加按 {@code userId:会话 id} 删掉本会话在 {@code agentscope_sessions}
  * 里的那一格。第一次写之前先<b>两个落点都断言</b>：Mongo 的当前库名等于
- * {@value #THROWAWAY_DATABASE}，MySQL 的 连接的目的地是 {@value #THROWAY_MYSQL_PLACEHOLDER}；
+ * {@value #THROWAWAY_DATABASE}，MySQL 连接的目的地是 {@value #THROWAWAY_MYSQL_ADDRESS}；
  * 任一覆盖哪天失效，这条会在第一次写之前红。
  *
  * <p><b>三条 @Scheduled 全部停摆</b>（与 {@code MessageWriterLiveTest} 同口径，Ruling 33）：
