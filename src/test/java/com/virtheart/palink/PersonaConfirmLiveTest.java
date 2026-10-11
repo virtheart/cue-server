@@ -1,13 +1,22 @@
 package com.virtheart.palink;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.virtheart.palink.core.agent.AgentPermissions;
+import com.virtheart.palink.core.agent.ConfirmReaper;
 import com.virtheart.palink.core.agent.ConfirmService;
 import com.virtheart.palink.core.agent.ConfirmStates;
+import com.virtheart.palink.core.agent.PersonaTools;
+import com.virtheart.palink.core.agent.SandboxCallContext;
+import com.virtheart.palink.core.agent.TaskPoller;
 import com.virtheart.palink.core.agent.TaskQueue;
 import com.virtheart.palink.core.agent.TaskStates;
 import com.virtheart.palink.core.agent.TaskTrigger;
+import com.virtheart.palink.core.exception.BizException;
 import com.virtheart.palink.core.model.AgentReplyService;
 import com.virtheart.palink.core.model.CallLogWriter;
 import com.virtheart.palink.core.model.MessageWriter;
@@ -21,6 +30,8 @@ import com.virtheart.palink.entity.PendingConfirm;
 import com.virtheart.palink.mapper.AgentMapper;
 import com.virtheart.palink.mapper.AgentTaskMapper;
 import com.virtheart.palink.mapper.PendingConfirmMapper;
+import com.virtheart.palink.service.ConversationService;
+import com.virtheart.palink.entity.vo.MessageVO;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
@@ -30,8 +41,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import javax.sql.DataSource;
@@ -39,6 +52,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
@@ -49,6 +65,7 @@ import java.util.concurrent.Semaphore;
 
 import static com.mongodb.client.model.Filters.eq;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
@@ -113,18 +130,23 @@ import static org.mockito.Mockito.when;
  * 沙盒回收器一轮会删真实用户的 Pod，未决授权回收器一轮会把库里过期仍 PENDING 的授权翻成 EXPIRED
  * 并改写那张卡片——而本类的断言正好要看"没人表过态的卡仍是 PENDING"。
  *
- * <p><b>留给第二部分的那几件</b>（本轮不做，件已按可直接复用的形状摆好）：派发补充 §4 的六笔真库账
- * （越权 UPDATE 零行、{@code uk_tool_call} 二次插入、{@code decide} 的事务回滚、
- * {@code selectByToolCallId} 两个 {@code @Param} 落列、跨租户撞号、到期两条查询与 {@code DATETIME(3)}）
- * 与 §4 第 6 条的多卡测量。可复用的口子：{@link #seedAgent(long, Integer)}（要"别人的档案"就用另一个
- * userId 再种一行）、{@link #seedScene(long, Integer)}（要"别人的会话与卡"就再种一套）、
- * {@link #park(Scene, String, Map)}（换成那个人的 {@link Scene} 就在他的会话上真挂起）、
- * {@link #personaColumns(long)} 与 {@link #ledgerStatus(long)}（裸 JDBC 读，不经实体缓存）。
- * 事务回滚那一条不需要把 {@link MessageWriter} 换成替身：恢复任务入队之后、改卡之前把这条会话的
- * <b>会话文档</b>从一次性库里删掉，{@code MessageWriter#updateAndPublish} 就会在真库上抛
- * {@code IllegalStateException}（它先读会话取 userId），而 {@code readCard} 只看消息 id 所以认领前
- * 一路放行——那正是"改卡失败要带着认领与入队一起回滚"的现场。多卡测量的入口是
- * {@link ScriptedModels} 的脚本在第 1 次回两份 {@code agent_update_persona} 提议（两个不同 id）。
+ * <p><b>第二部分（本类现在的全部内容）</b>：派发补充 §4 的六笔真库账 + §4 第 6 条的多卡测量 + brief 第 4 条
+ * 会话冻结核验，逐条都有自己的用例与显式断言，没有一条是"顺带覆盖"：
+ * 越权 UPDATE 零行（外加同一工具同一张表的正控制）、{@code openCard} 回填前那行空串 {@code message_id}
+ * 真的插进过真表（并把 Task 8 对它的处置钉上）、{@code decide} 的 {@code selectOne} 真带 {@code user_id}、
+ * {@code uk_tool_call} 真挡住第二次同 id、{@code decide} 的 {@code @Transactional} 真回滚（用 part A §6
+ * 那条无 mock 的口子：会话文档抽掉让 {@code updateAndPublish} 在真库上抛）、
+ * {@code selectByToolCallId} 两个 {@code @Param} 落列并把跨租户撞号跑到 {@code FAILED}（走<b>真轮询器</b>）、
+ * {@code selectExpiredPending} 只收到点的行、{@code expireStale} 的谓词里真没有 TTL、
+ * {@code DATETIME(3)} 与 Java 时钟存取一致、回收器那行汇总在真行上数得对。
+ * 多卡那一条<b>只测量不断言语义</b>（断言只留三处事实锚点），观察到的顺序如实打在证据行里。
+ *
+ * <p>这几件事里有三件（WHERE 里到底有没有那一列、两个 {@code @Param} 各落到哪一列、整会话那条查询
+ * 带没带 TTL 条件）在 Java 层没有任何观测面——MyBatis-Plus 把列名与参数推迟到渲染 SQL 时才取，
+ * 删掉条件整套单测照样绿。这里唯一的取证口是把 MyBatis 在 DEBUG 发出的那两行
+ * （{@code ==>  Preparing} / {@code ==> Parameters}）与它回读的 {@code <==  Updates: n} 接下来
+ * （{@link #capture} 与 {@link #statement}），所以这些断言读的是<b>真发往 MySQL 的语句文本</b>，
+ * 而行为断言（0 行、别人的行原样、1062、FAILED）一起给。
  */
 @SpringBootTest(properties = {
     // 一次性 Mongo 库：键名照 application.yaml 里那一份（spring.mongodb.uri），库名换成
@@ -150,6 +172,12 @@ class PersonaConfirmLiveTest {
 
     /** 种下去的档案与会话都归在这个合成用户名下：一个不存在的号，残行既显示不到端上，也推不到任何人。 */
     private static final long SEED_USER_ID = 9_011_001L;
+
+    /**
+     * 第二个人：六笔账里"别人的档案""别人的卡""跨租户撞号"都要一个真实的另一个归属人，
+     * 而且他同样是一次性库里的合成号——本类从不读开发者库里的任何一行。
+     */
+    private static final long OTHER_USER_ID = 9_011_002L;
 
     /** 种的档案初始年纪；三条用例都从这里出发（脚本模型抄进 {@code expect_age} 的就是这个值）。 */
     private static final int SEED_AGE = 30;
@@ -177,6 +205,18 @@ class PersonaConfirmLiveTest {
 
     @Autowired
     private DataSource dataSource;
+
+    /** Task 10 的回收器：那笔"汇总 INFO 在真库上数得对"的账只能叫它自己扫真行。 */
+    @Autowired
+    private ConfirmReaper confirmReaper;
+
+    /** 真轮询器：撞号那一笔要的不是"我 catch 到一个异常"，而是"用户这一次点下去在队列里留下什么"。 */
+    @Autowired
+    private TaskPoller taskPoller;
+
+    /** USER 回合唯一的入队点（{@code expireStale} → {@code enqueue} 那个钩子本体），冻结核验走它。 */
+    @Autowired
+    private ConversationService conversationService;
 
     /**
      * 型号装配口换成替身：一次性库里 {@code cue_model_config} 是空的（Flyway 只建结构），
@@ -214,6 +254,28 @@ class PersonaConfirmLiveTest {
 
     /** 主用例那一套场景：本人的档案、本人的会话、那条触发用的用户消息。 */
     private Scene scene;
+
+    /**
+     * 接住下来的日志（key 是挂 appender 的类；mapper 接口也按它取 logger 名，
+     * 因为 MyBatis 是以 {@code 接口全限定名.方法名} 作 logger 名的）。
+     *
+     * <p>为什么这里要接日志而不是"顺手看一眼"：六笔账里有三笔钉的是<b>真发出去的 SQL 文本</b>——
+     * {@code WHERE} 里到底有没有那一列、两个 {@code @Param} 各落到哪一列、那条整会话查询到底带没带 TTL 条件。
+     * 这三件事在 mock 层是被 MyBatis-Plus 延迟绑定的 wrapper 挡住的（Task 5/8 撞的是同一面墙），
+     * 而在真库上唯一的观测口就是 MyBatis 在 DEBUG 打出来的那两行
+     * （{@code ==>  Preparing} 与 {@code ==> Parameters}），加上它回读的 {@code <==  Updates: n}。
+     */
+    private final Map<Class<?>, Capture> captures = new LinkedHashMap<>();
+
+    /**
+     * 一处日志接管的现场：appender 与它改动前的 level/additive，{@code @AfterEach} 按这个还原。
+     *
+     * @param appender         接事件的环形表
+     * @param previousLevel    这个 logger 原本的 level（null 表示原本继承父级）
+     * @param previousAdditive 原本是否向 root 传递（关掉它是为了本类故意的失败路径不刷屏）
+     */
+    private record Capture(ListAppender<ILoggingEvent> appender, Level previousLevel, boolean previousAdditive) {
+    }
 
     /**
      * 一套种好的场景：谁的档案、哪条会话、会话里那条触发普通回合的用户消息及其 seq。
@@ -381,11 +443,22 @@ class PersonaConfirmLiveTest {
      * @return 一次 {@code agent_update_persona} 提议的回复；权限表会把它 park 住，工具方法体一次都不进
      */
     private static ChatResponse proposal(String callId, Map<String, Object> args) {
-        // content 是入参的 JSON 文本：框架执行工具前校验的是它，不是 input（ToolExecutor.java:204）
-        ToolUseBlock toolUse = ToolUseBlock.builder().id(callId).name(AgentPermissions.PERSONA_TOOL)
-            .input(args).content(JSONUtil.toJsonStr(args)).build();
         return ChatResponse.builder().id("r-" + callId)
-            .content(List.of(toolUse)).finishReason("tool_calls").build();
+            .content(List.of(toolUseBlock(callId, args))).finishReason("tool_calls").build();
+    }
+
+    /**
+     * 一次 {@code agent_update_persona} 提议的那一块本身（{@link #proposal} 与多卡那一条共用它——
+     * 一份 builder 形状写在两处就是等它漂移）。
+     *
+     * @param callId 这次调用的 id
+     * @param args   提议的参数
+     * @return 带 id、工具名、input 与 content 文本的 {@code ToolUseBlock}
+     */
+    private static ToolUseBlock toolUseBlock(String callId, Map<String, Object> args) {
+        // content 是入参的 JSON 文本：框架执行工具前校验的是它，不是 input（ToolExecutor.java:204）
+        return ToolUseBlock.builder().id(callId).name(AgentPermissions.PERSONA_TOOL)
+            .input(args).content(JSONUtil.toJsonStr(args)).build();
     }
 
     /**
@@ -483,6 +556,303 @@ class PersonaConfirmLiveTest {
         assertThat(card).as("账本说它指向这条消息，会话里却没有").isNotNull();
         return card;
     }
+
+    // ============================================== 第二部分：六笔真库账 + 一次多卡测量要用的口子
+    // 上面那些是 part A 已有的件（Scene / seedScene / seedAgent / park / confirmTask /
+    // personaColumns / ledgerStatus / persistedState / lastMessageOfType / cardDocument），
+    // 下面这一组是六笔账共同要的形状：按 id 的裸读、真发出去的 SQL 文本、直插的账本行、真轮询器的收尾。
+
+    /**
+     * 接住某个类（或某个 mapper 接口）的日志。
+     *
+     * <p>additive 关掉：本类故意走失败路径（撞键、改卡抛、会话被抽掉），那些堆栈不该为了看它们
+     * 把控制台刷一遍；要看的内容都由 {@link #statement} 与用例自己从 appender 里读。
+     *
+     * @param owner    logger 名对应的类（mapper 接口就写接口）
+     * @param sqlDebug 是否把 level 压到 DEBUG：MyBatis 的 {@code ==>  Preparing} 只在 DEBUG 出
+     * @return 这一处的接管现场（同一个类重复调用返回同一个，事件累加不清空，用例按内容取）
+     */
+    private Capture capture(Class<?> owner, boolean sqlDebug) {
+        Capture existing = captures.get(owner);
+        if (existing != null) {
+            return existing;
+        }
+        Logger logger = (Logger) LoggerFactory.getLogger(owner);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        Capture capture = new Capture(appender, logger.getLevel(), logger.isAdditive());
+        logger.addAppender(appender);
+        logger.setAdditive(false);
+        if (sqlDebug) {
+            logger.setLevel(Level.DEBUG);
+        }
+        captures.put(owner, capture);
+        return capture;
+    }
+
+    /** 还原 {@link #capture} 动过的 level 与 additive 并摘掉 appender：别把 DEBUG 留给后面每一个测试类。 */
+    private void releaseCaptures() {
+        captures.forEach((owner, capture) -> {
+            Logger logger = (Logger) LoggerFactory.getLogger(owner);
+            logger.detachAppender(capture.appender());
+            logger.setLevel(capture.previousLevel());
+            logger.setAdditive(capture.previousAdditive());
+        });
+        captures.clear();
+    }
+
+    /**
+     * 读回真发出去的那条语句：{@code ==>  Preparing} + 紧跟的 {@code ==> Parameters}
+     * + 它回读的 {@code <==  Updates: n}（n 就是"几行受影响"的真值，越权那一笔账要的就是这个 0）。
+     *
+     * <p>取<b>最后</b>一条匹配的：一个用例里同一条语句可能发好几次，要的是刚发生的那一次。
+     *
+     * @param capture {@link #capture} 接下来的现场
+     * @param contains 用来认这条语句的关键字（列名或表名片段）
+     * @return 三段拼起来的一行；一条都没抓到就把已抓到的全部列出来再失败
+     */
+    private static String statement(Capture capture, String contains) {
+        List<ILoggingEvent> events = capture.appender().list;
+        for (int i = events.size() - 1; i >= 0; i--) {
+            String preparing = events.get(i).getFormattedMessage();
+            if (!preparing.contains("Preparing:") || !preparing.contains(contains)) {
+                continue;
+            }
+            StringBuilder one = new StringBuilder(preparing);
+            for (int j = i + 1; j < events.size(); j++) {
+                String next = events.get(j).getFormattedMessage();
+                if (next.contains("Preparing:")) {
+                    break;
+                }
+                if (next.contains("Parameters:") || next.contains("Updates:") || next.contains("Total:")) {
+                    one.append(" || ").append(next.trim());
+                }
+                if (next.contains("Updates:")) {
+                    break;
+                }
+            }
+            return one.toString();
+        }
+        throw new AssertionError("没抓到含「" + contains + "」的 SQL，已抓到：" + sqlDump(capture));
+    }
+
+    /**
+     * @param capture 接管现场
+     * @return 这个 logger 到目前为止发出的全部语句（证据行与失败信息用）
+     */
+    private static String sqlDump(Capture capture) {
+        List<String> all = new ArrayList<>();
+        for (ILoggingEvent event : capture.appender().list) {
+            String text = event.getFormattedMessage();
+            if (text.contains("Preparing:")) {
+                all.add(text.trim());
+            }
+        }
+        return String.join(" ;; ", all);
+    }
+
+    /**
+     * 裸 JDBC 发一条查询，把每一格折成字符串（{@code null} 折成字面 "NULL"，让"没有"与"空串"分得开）。
+     *
+     * @param sql  带占位符的语句
+     * @param args 按位的参数（只走占位符，不拼字面量）
+     * @return 逐行逐列的字符串表
+     * @throws SQLException 读不到——那是环境问题，报告里按环境说
+     */
+    private List<List<String>> query(String sql, Object... args) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(sql)) {
+            for (int i = 0; i < args.length; i++) {
+                ps.setObject(i + 1, args[i]);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                int columns = rs.getMetaData().getColumnCount();
+                List<List<String>> rows = new ArrayList<>();
+                while (rs.next()) {
+                    List<String> row = new ArrayList<>();
+                    for (int i = 1; i <= columns; i++) {
+                        row.add(rs.getObject(i) == null ? "NULL" : String.valueOf(rs.getObject(i)));
+                    }
+                    rows.add(row);
+                }
+                return rows;
+            }
+        }
+    }
+
+    /**
+     * @param sql  恰好回一行一列的查询
+     * @param args 按位参数
+     * @return 那一格（{@code null} 折成字面 "NULL"）
+     * @throws SQLException 读不到
+     */
+    private String scalar(String sql, Object... args) throws SQLException {
+        List<List<String>> rows = query(sql, args);
+        assertThat(rows).as("这条查询没回恰好一行：" + sql).hasSize(1);
+        return rows.get(0).get(0);
+    }
+
+    /**
+     * @param sql  一条 {@code SELECT COUNT(*)}
+     * @param args 按位参数
+     * @return 行数
+     * @throws SQLException 读不到
+     */
+    private int count(String sql, Object... args) throws SQLException {
+        return Integer.parseInt(scalar(sql, args));
+    }
+
+    /**
+     * @param pendingIds 账本 id（本类自己种的，来自数据库自增，不是外部输入）
+     * @return 这些账本行排出的恢复任务条数（"作废不入队"与"回滚没留下任务"两条都读这个）
+     * @throws SQLException 读不到
+     */
+    private int resumeTaskCount(long... pendingIds) throws SQLException {
+        if (pendingIds.length == 0) {
+            return 0;
+        }
+        StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM cue_task WHERE pending_confirm_id IN (");
+        for (int i = 0; i < pendingIds.length; i++) {
+            sql.append(i == 0 ? "?" : ",?");
+        }
+        sql.append(')');
+        Object[] args = new Object[pendingIds.length];
+        for (int i = 0; i < pendingIds.length; i++) {
+            args[i] = pendingIds[i];
+        }
+        return count(sql.toString(), args);
+    }
+
+    /**
+     * 直插一行账本（真 mapper、真表、真列默认值）：到期那几笔账要按分钟级摆 {@code expires_at}，
+     * 走 {@code openCard} 就只能拿到 {@code now+30min} 那一个值，量不出"只收到点的行"。
+     *
+     * <p>种的形状照生产：状态给 {@link ConfirmStates} 里的字面量，{@code message_id} 由调用方决定
+     * 是空串（残留行）、真卡片 id、还是一个合法却不存在的 id（"读不回卡片文档"那一档）。
+     *
+     * @param target     挂在哪套场景上（决定 conversation_id / agent_id / user_id 三列）
+     * @param toolCallId 这一行的唯一键值（每次现取，撞了就是本类自己的 bug）
+     * @param messageId  卡片消息 id，见上
+     * @param status     状态
+     * @param expiresAt  到期时刻（要精确到毫秒的场合先 {@code truncatedTo(MILLIS)}，理由见那条 DATETIME(3) 的账）
+     * @return 插进去的那一行（id 已由数据库回填，并已记进清理名单）
+     */
+    private PendingConfirm seedLedger(Scene target, String toolCallId, String messageId, String status,
+                                     LocalDateTime expiresAt) {
+        PendingConfirm row = new PendingConfirm();
+        row.setConversationId(target.conversationId());
+        row.setAgentId(target.agentId());
+        row.setUserId(target.userId());
+        row.setToolCallId(toolCallId);
+        row.setToolName(AgentPermissions.PERSONA_TOOL);
+        row.setProposed(JSONUtil.toJsonStr(Map.of("id", toolCallId, "name", AgentPermissions.PERSONA_TOOL,
+            "input", Map.of("age", 33, "expect_age", target.age()))));
+        row.setStatus(status);
+        row.setMessageId(messageId);
+        row.setExpiresAt(expiresAt);
+        assertThat(pendingMapper.insert(row)).as("账本行没插进去，后面比的都是空").isEqualTo(1);
+        pendingIds.add(row.getId());
+        return row;
+    }
+
+    /**
+     * 按 id 把 {@code expires_at} 挪到某个时刻（回收器那笔账要一行"真卡片但已到点"的行，
+     * 而 {@code openCard} 只给 {@code now+30min}；走裸 JDBC 而不是重插，是为了让那一行仍然是
+     * 生产代码开出来的形状）。
+     *
+     * @param rowId 账本 id
+     * @param at    挪到哪一刻（用 {@code Timestamp} 递，避免 DATETIME(3) 那一位被驱动折成秒）
+     * @throws SQLException 挪不动
+     */
+    private void pushExpiresAt(long rowId, LocalDateTime at) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(
+                 "UPDATE cue_pending_confirm SET expires_at = ? WHERE id = ?")) {
+            ps.setTimestamp(1, Timestamp.valueOf(at));
+            ps.setLong(2, rowId);
+            assertThat(ps.executeUpdate()).as("那一行不在了？").isEqualTo(1);
+        }
+    }
+
+    /**
+     * 把真表里那一格的 {@code DATETIME(3)} 读回成 Java 的本地时刻（{@code Timestamp#toLocalDateTime}）。
+     *
+     * <p>这就是那条"存取一致"的账用的读法：写入方是 Java 时钟（{@code openCard} 的
+     * {@code LocalDateTime.now().plusMinutes(TTL)} 与我这里种的 {@code now±1min}），读回方也是 Java 时钟，
+     * 中间那一趟必须不整体偏移。
+     *
+     * @param rowId 账本 id
+     * @return 存进去再取出来的那一刻
+     * @throws SQLException 读不到
+     */
+    private LocalDateTime storedExpiresAt(long rowId) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement ps = connection.prepareStatement(
+                 "SELECT expires_at FROM cue_pending_confirm WHERE id = ?")) {
+            ps.setLong(1, rowId);
+            try (ResultSet rs = ps.executeQuery()) {
+                assertThat(rs.next()).as("账本行不见了").isTrue();
+                return rs.getTimestamp("expires_at").toLocalDateTime();
+            }
+        }
+    }
+
+    /**
+     * 交给<b>真轮询器</b>领走一条 QUEUED 任务并跑到终态（claim → runner → succeed/fail 是生产唯一的收尾路径）。
+     *
+     * <p>要它而不是自己 {@code runner.run(task)} 的原因：本类有两笔账要看"这一轮到底<b>失败</b>成什么样"
+     * ——跨租户撞号在用户那侧的结局不是异常栈，而是 {@code cue_task} 那一行落成 FAILED 且
+     * {@code error} 里带着 1062 的原话。只有轮询器会写那一格。
+     *
+     * <p>调用前队列里必须只有这一条 QUEUED（{@code selectClaimableId} 取的是 seq 最小的队首，
+     * 领错人就是拿别人的回合来断言），这条在这里断言而不是靠约定。
+     *
+     * @param taskId   要它领走的那条
+     * @param expected 期望的终态
+     * @return 读回来的终态
+     * @throws SQLException       读不到那一行
+     * @throws InterruptedException 等收尾时被中断（环境问题）
+     */
+    private String runThroughPoller(long taskId, String expected) throws SQLException, InterruptedException {
+        assertThat(count("SELECT COUNT(*) FROM cue_task WHERE status = ?", TaskStates.QUEUED))
+            .as("轮询器按 seq 取队首：进这一句之前队列里只该有本类刚排的那一条")
+            .isEqualTo(1);
+        taskPoller.poll();
+        long deadline = System.currentTimeMillis() + 30_000L;
+        String status = scalar("SELECT status FROM cue_task WHERE id = ?", taskId);
+        while ((TaskStates.QUEUED.equals(status) || TaskStates.RUNNING.equals(status))
+            && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50L);
+            status = scalar("SELECT status FROM cue_task WHERE id = ?", taskId);
+        }
+        assertThat(status).as("真轮询器没把它收成 " + expected).isEqualTo(expected);
+        return status;
+    }
+
+    /**
+     * @param messageId 卡片消息 id
+     * @return 那张卡片此刻在真 Mongo 里的 status（端上显示的就是它）
+     */
+    private String cardStatus(String messageId) {
+        return JSONUtil.parseObj(cardDocument(messageId).getString("content")).getStr("status");
+    }
+
+    /**
+     * 同一次模型回复里递<b>两个</b> {@code agent_update_persona} 提议（派发补充 §4 第 6 条的输入形状；
+     * 形状照 {@code AgentReplyResumeTest#twoProposals}）。
+     *
+     * @param first   第一块的 id 与参数
+     * @param second  第二块的 id 与参数
+     * @return 一条 content 里带两个 ToolUseBlock 的回复
+     */
+    private static ChatResponse twoProposals(Map.Entry<String, Map<String, Object>> first,
+                                            Map.Entry<String, Map<String, Object>> second) {
+        return ChatResponse.builder().id("r-two")
+            .content(List.of(toolUseBlock(first.getKey(), first.getValue()),
+                toolUseBlock(second.getKey(), second.getValue())))
+            .finishReason("tool_calls").build();
+    }
+
 
     @Test
     void 点头之后框架恢复执行并真的改了库里那一行() throws Exception {
@@ -587,6 +957,722 @@ class PersonaConfirmLiveTest {
     }
 
     /**
+     * @param statement {@link #statement} 拼出来的那三段
+     * @return MyBatis 回读的"影响了几行"（越权那一笔账要钉的就是这个 0）
+     */
+    private static String affectedRows(String statement) {
+        int at = statement.indexOf("Updates:");
+        assertThat(at).as("这条语句没回读影响行数，取证失败：" + statement).isNotNegative();
+        return statement.substring(at + "Updates:".length()).trim().split("[^0-9-]")[0].trim();
+    }
+
+    /**
+     * 把某条会话的账本行原样读回来进证据行（多卡那一条要看的是"每一张卡各自是什么状态"，
+     * 不是某一个 id 的状态）。
+     *
+     * @param conversationId 会话 id
+     * @return {@code tool_call_id|status|message_id|expires_at} 逐行拼起来的一串
+     * @throws SQLException 读不到
+     */
+    private String ledgerShape(String conversationId) throws SQLException {
+        return query("SELECT tool_call_id, status, message_id, expires_at FROM cue_pending_confirm"
+            + " WHERE conversation_id = ? ORDER BY id", conversationId).toString();
+    }
+
+    /**
+     * @param conversationId 会话 id
+     * @return 这条会话在 {@code cue_task} 里的全部行（类型、状态、挂的账本、排队键、error 原文）
+     * @throws SQLException 读不到
+     */
+    private String taskShape(String conversationId) throws SQLException {
+        return query("SELECT id, trigger_type, status, pending_confirm_id, seq, error FROM cue_task"
+            + " WHERE conversation_id = ? ORDER BY seq, id", conversationId).toString();
+    }
+
+    /**
+     * 为第二部分的一条用例再开一套属于<b>别人</b>的场景（档案 + 会话 + 触发消息）。
+     *
+     * @param age 他那一份档案的年纪
+     * @return 那套场景
+     */
+    private Scene otherScene(int age) {
+        return seedScene(OTHER_USER_ID, age);
+    }
+
+    /**
+     * 越权那一笔账（派发补充 §4 第 1 条，Task 5 的 {@code .eq(Agent::getUserId, …)}）。
+     *
+     * <p><b>为什么这里是直接构造 {@link PersonaTools} 而不是让框架跑一轮</b>：框架那条路在
+     * {@code AgentReplyService#run} 的第一句就按 {@code (id, user_id)} 读档案，读不到
+     * （"智能体不存在或不属于该用户"）压根走不到工具，于是那条 UPDATE 永远不发——
+     * 真库上唯一能走到"别人的 agentId + 自己的 userId"这格的就是工具对象本身，
+     * 而 {@code SandboxToolFactory} 递给它的正是同一份 {@code (agentMapper, snapshot, context)}。
+     *
+     * <p>反面证据一起给：同一个工具类、同一张真表，把归属换成<b>正主</b>时那一行真的改得动。
+     * 少了这条正控制，"0 行"可能只是 WHERE 里任何一处写错，而不是归属挡住了。
+     */
+    @Test
+    void 拿着别人的档案去改时一行都改不到而正主改得动() throws Exception {
+        Capture sql = capture(AgentMapper.class, true);
+        long foreignId = seedAgent(OTHER_USER_ID, 41);
+        Agent foreign = agentMapper.selectById(foreignId);
+        assertThat(foreign).as("别人那一行没读回来，后面比的是空").isNotNull();
+        Map<String, Object> before = personaColumns(foreignId);
+
+        PersonaTools crossUser = new PersonaTools(agentMapper, foreign,
+            new SandboxCallContext(foreignId, scene.userId(), 0L, scene.conversationId()));
+        String crossed = crossUser.updatePersona(null, 42, null, null, null, foreign.getAge(), null, null);
+
+        assertThat(JSONUtil.parseObj(crossed).getBool("ok")).as("越权这一次不许报成功").isFalse();
+        assertThat(JSONUtil.parseObj(crossed).getStr("reason")).isEqualTo("agent_gone");
+        assertThat(personaColumns(foreignId)).as("别人那一行一个字都不许动").isEqualTo(before);
+        assertThat(scalar("SELECT age FROM cue_agent WHERE id = ?", foreignId)).isEqualTo("41");
+        String crossUpdate = statement(sql, "UPDATE cue_agent");
+        assertThat(crossUpdate.substring(crossUpdate.lastIndexOf("WHERE")))
+            .as("WHERE 里必须两列都在：只按 id 改就是允许拿别人的 id 改别人的档案")
+            .contains("user_id");
+        assertThat(affectedRows(crossUpdate)).as("真库上受影响的行数").isEqualTo("0");
+
+        Agent mine = agentMapper.selectById(scene.agentId());
+        PersonaTools owner = new PersonaTools(agentMapper, mine,
+            new SandboxCallContext(scene.agentId(), scene.userId(), 0L, scene.conversationId()));
+        String changed = owner.updatePersona(null, 37, null, null, null, mine.getAge(), null, null);
+
+        assertThat(JSONUtil.parseObj(changed).getBool("ok")).isTrue();
+        assertThat(scalar("SELECT age FROM cue_agent WHERE id = ?", scene.agentId())).isEqualTo("37");
+        assertThat(affectedRows(statement(sql, "UPDATE cue_agent"))).isEqualTo("1");
+
+        System.out.println("PersonaConfirmLiveTest[t5-cross-user] 越权回包=" + crossed
+            + " 越权那条语句=" + crossUpdate + " 越权后别人那一行=" + personaColumns(foreignId)
+            + " 正主那条语句=" + statement(sql, "UPDATE cue_agent") + " 正主那一行=" + personaColumns(scene.agentId()));
+    }
+
+    /**
+     * Task 6 那笔账（派发补充 §4 第 2 条）：<b>回填之前</b>那个 {@code message_id=""} 的行形状，
+     * 由生产代码 {@code ConfirmService#openCard} 在真表上插出来过一次，并被真表原样收下来。
+     *
+     * <p>part A 的三条流程证明的是"回填<em>之后</em>读回来非空"，这一条钉的是另一半：
+     * {@code openCard} 的顺序是"插账本 → append 卡片 → 回填"，把会话文档抽掉就让第二步在真库上抛
+     * （{@code MessageWriter#append} 读不到会话就 fail-fast），第一步那条 INSERT 已经按 autocommit 落了，
+     * 于是账上留下的正是"回填之前"的那一行——不是我手搓的一行假形状。
+     *
+     * <p>顺带把 Task 8 对这一档行的处置钉在真库上：端上点它走的是"确认请求不存在"，
+     * 而不是拿空串去 {@code new ObjectId("")} 炸一个解析错误，也不许为它排恢复任务。
+     */
+    @Test
+    void 卡片没落成的那一行真的以空串message_id插在真表上() throws Exception {
+        String toolCallId = "tc-t11-residue-" + System.nanoTime();
+        Capture sql = capture(PendingConfirmMapper.class, true);
+        when(modelFactory.create(any())).thenReturn(new ScriptedModels(round ->
+            proposal(toolCallId, Map.of("age", 33, "expect_age", scene.age()))));
+        AgentTask turn = taskQueue.enqueue(scene.agentId(), scene.userId(), scene.conversationId(),
+            scene.triggerSeq());
+        taskIds.add(turn.getId());
+        messageWriter.conversations().deleteOne(eq("_id", new ObjectId(scene.conversationId())));
+
+        assertThatThrownBy(() -> runner.run(turn)).isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("会话不存在");
+
+        long rowId = Long.parseLong(scalar(
+            "SELECT id FROM cue_pending_confirm WHERE tool_call_id = ?", toolCallId));
+        pendingIds.add(rowId);
+        assertThat(scalar("SELECT status FROM cue_pending_confirm WHERE id = ?", rowId))
+            .isEqualTo(ConfirmStates.PENDING);
+        assertThat(scalar("SELECT message_id FROM cue_pending_confirm WHERE id = ?", rowId)).isEmpty();
+        // 空串而不是 NULL：那一列 NOT NULL 且没有默认值，写成 null 就是真库上的 ERROR 1364
+        assertThat(scalar("SELECT CHAR_LENGTH(message_id) FROM cue_pending_confirm WHERE id = ?", rowId))
+            .isEqualTo("0");
+        assertThat(scalar("SELECT ISNULL(message_id) FROM cue_pending_confirm WHERE id = ?", rowId))
+            .as("这一格必须是空串而不是 null")
+            .isEqualTo("0");
+        assertThat(messageWriter.messages().countDocuments(new Document("conversationId",
+            new ObjectId(scene.conversationId())).append("type", "AUTHORIZATION")))
+            .as("账本落了、卡片一张都没落——正是 openCard 方法注释里写的第一种残留")
+            .isZero();
+        String insert = statement(sql, "INSERT INTO cue_pending_confirm");
+        assertThat(insert).as("那条 INSERT 里必须带上 message_id 这一列").contains("message_id");
+        assertThat(affectedRows(insert)).isEqualTo("1");
+
+        assertThatThrownBy(() -> confirmService.decide(scene.userId(), toolCallId, true))
+            .isInstanceOf(BizException.class).hasMessageContaining("确认请求不存在");
+        assertThat(ledgerStatus(rowId)).as("点不动也不许把这一行改成任何东西").isEqualTo(ConfirmStates.PENDING);
+        assertThat(resumeTaskCount(rowId)).isZero();
+
+        System.out.println("PersonaConfirmLiveTest[t6-residue] 残留行=" + query(
+            "SELECT id, status, CONCAT('[', message_id, ']') , tool_name FROM cue_pending_confirm WHERE id = ?", rowId)
+            + " 那条INSERT=" + insert);
+    }
+
+    /**
+     * Task 8 那笔账之一（派发补充 §4 第 3 条）：{@code decide} 的 {@code selectOne} 在真库上真带
+     * {@code user_id}，别人的 {@code toolCallId} 拿自己的 userId 点不动。
+     *
+     * <p>SQL 文本是这条的<b>主要</b>证据：抛 {@code notFound} 这件事本身分不出"SQL 挡的"还是
+     * {@code decide} 里 Java 那第二次归属比对挡的（两层都在，删掉任一层都还响）。
+     * 于是这里同时读回真发出去的那条 {@code SELECT}：{@code WHERE} 里两列都在、
+     * 两个参数按位置绑对（{@code toolCallId(String)} 在前、{@code userId(Long)} 在后），
+     * 才叫"那一列真在 SQL 里"。
+     */
+    @Test
+    void 别人账上的toolCallId在自己这里点不动而那一行一个字没被改() throws Exception {
+        Scene other = otherScene(41);
+        String toolCallId = "tc-t11-foreign-" + System.nanoTime();
+        PendingConfirm foreign = park(other, toolCallId, Map.of("age", 42, "expect_age", 41));
+        String foreignCard = foreign.getMessageId();
+        Capture sql = capture(PendingConfirmMapper.class, true);
+
+        assertThatThrownBy(() -> confirmService.decide(scene.userId(), toolCallId, true))
+            .isInstanceOf(BizException.class).hasMessageContaining("确认请求不存在");
+
+        assertThat(ledgerStatus(foreign.getId())).as("别人那一行的状态没被动").isEqualTo(ConfirmStates.PENDING);
+        assertThat(scalar("SELECT message_id FROM cue_pending_confirm WHERE id = ?", foreign.getId()))
+            .isEqualTo(foreignCard);
+        assertThat(cardStatus(foreignCard)).as("别人的卡片也还挂着待确认").isEqualTo(ConfirmStates.PENDING);
+        assertThat(resumeTaskCount(foreign.getId())).as("点错了人也不该排出恢复任务").isZero();
+        String select = statement(sql, "FROM cue_pending_confirm WHERE");
+        assertThat(select.substring(select.lastIndexOf("WHERE"))).contains("user_id");
+        assertThat(select).contains(toolCallId + "(String), " + scene.userId() + "(Long)");
+
+        System.out.println("PersonaConfirmLiveTest[t8-foreign-decide] 别人的行="
+            + query("SELECT id, user_id, status FROM cue_pending_confirm WHERE id = ?", foreign.getId())
+            + " 我递进去的归属=" + scene.userId() + " 真发出去的语句=" + select);
+    }
+
+    /**
+     * Task 8 那笔账之二：{@code uk_tool_call} 在真表上挡住第二次同 id 的插入。
+     *
+     * <p>这一条只<b>量</b>键的形状，不改键：V3 那条唯一键是<b>单列</b>全局唯一
+     * （{@code UNIQUE KEY uk_tool_call (tool_call_id)}），所以"另一个人在同一时刻挂着同一个
+     * {@code tool_call_id}"在库层面开不出第二行——跨租户撞号的后果见那条 FAILED 的账。
+     * 要不要把它换成 {@code (tool_call_id, user_id)} 是活 Schema 的决定，归开发者，不在本轮范围。
+     */
+    @Test
+    void 同一个tool_call_id第二次插入被全局唯一键挡在别人账外() throws Exception {
+        String toolCallId = "tc-t11-uk-" + System.nanoTime();
+        PendingConfirm mine = park(scene, toolCallId, Map.of("age", 33, "expect_age", scene.age()));
+        String myCard = mine.getMessageId();
+        Scene other = otherScene(41);
+
+        assertThatThrownBy(() -> pendingMapper.insert(
+            ledgerTemplate(other, toolCallId, "", ConfirmStates.PENDING,
+                LocalDateTime.now().plusMinutes(30))))
+            .isInstanceOf(DuplicateKeyException.class)
+            .hasMessageContaining("Duplicate entry")
+            .hasMessageContaining("uk_tool_call");
+
+        assertThat(pendingMapper.selectByToolCallId(toolCallId, OTHER_USER_ID)).isNull();
+        assertThat(count("SELECT COUNT(*) FROM cue_pending_confirm WHERE tool_call_id = ?", toolCallId))
+            .as("同一个 id 全库只有一行——撞键那一次一行都没插进去").isEqualTo(1);
+        assertThat(ledgerStatus(mine.getId())).isEqualTo(ConfirmStates.PENDING);
+        assertThat(scalar("SELECT message_id FROM cue_pending_confirm WHERE id = ?", mine.getId()))
+            .isEqualTo(myCard);
+
+        System.out.println("PersonaConfirmLiveTest[t8-uk-tool-call] 撞键后这个 id 的行="
+            + query("SELECT id, user_id, status FROM cue_pending_confirm WHERE tool_call_id = ?", toolCallId));
+    }
+
+    /**
+     * Task 8 那笔账之三（mock 层唯一钉不住的那一条）：{@code decide} 的 {@code @Transactional} 真回滚。
+     *
+     * <p>不需要把 {@link MessageWriter} 换成替身（part A §6 那条口子）：认领之后、入队恢复任务之后、
+     * 改卡片之前把<b>会话文档</b>从一次性库里抽掉，{@code updateAndPublish} 就在真库上抛
+     * {@code IllegalStateException}，而 {@code readCard} 只看消息 {@code _id}，所以认领前一路放行。
+     *
+     * <p>要看的三件事：账本回到 {@code PENDING}、{@code cue_task} 里<b>没有</b>恢复任务、卡片还停在
+     * 待确认。补回会话再点一次还得成——那才是"什么都没发生"而不是"回滚回坏了"。
+     */
+    @Test
+    void 改卡失败时认领与恢复任务一起回滚而补回来再点一次是干净的() throws Exception {
+        String toolCallId = "tc-t11-rollback-" + System.nanoTime();
+        PendingConfirm row = park(scene, toolCallId, Map.of("age", 33, "expect_age", scene.age()));
+        Document conversation = messageWriter.conversations()
+            .find(eq("_id", new ObjectId(scene.conversationId()))).first();
+        assertThat(conversation).isNotNull();
+        String cardBefore = cardDocument(row.getMessageId()).getString("content");
+
+        messageWriter.conversations().deleteOne(eq("_id", new ObjectId(scene.conversationId())));
+
+        assertThatThrownBy(() -> confirmService.decide(scene.userId(), toolCallId, true))
+            .isInstanceOf(IllegalStateException.class).hasMessageContaining("会话不存在");
+
+        assertThat(ledgerStatus(row.getId()))
+            .as("那条 UPDATE 得跟着事务回去").isEqualTo(ConfirmStates.PENDING);
+        assertThat(resumeTaskCount(row.getId()))
+            .as("恢复任务不许留在队列里等一个已经不存在的交易").isZero();
+        assertThat(cardDocument(row.getMessageId()).getString("content"))
+            .as("卡片也还在待确认——三方一致").isEqualTo(cardBefore);
+
+        messageWriter.conversations().insertOne(conversation);
+        confirmService.decide(scene.userId(), toolCallId, true);
+
+        assertThat(ledgerStatus(row.getId())).isEqualTo(ConfirmStates.ALLOWED);
+        AgentTask resume = confirmTask(scene.userId(), row.getId(), cardDocument(row.getMessageId()).getLong("seq"));
+        assertThat(cardStatus(row.getMessageId())).isEqualTo(ConfirmStates.ALLOWED);
+
+        System.out.println("PersonaConfirmLiveTest[t8-rollback] 回滚后账本状态=PENDING 恢复任务条数=0"
+            + " 卡片原样=" + cardBefore.substring(0, Math.min(60, cardBefore.length()))
+            + " 补回会话后一次点成：状态=" + ledgerStatus(row.getId()) + " 恢复任务=" + taskShape(scene.conversationId())
+            + "（任务 id=" + resume.getId() + " 已记进清理名单）");
+    }
+
+    /**
+     * Task 9 那笔账（派发补充 §4 第 4 条）：{@code selectByToolCallId} 的两个 {@code @Param}
+     * 真落到 {@code tool_call_id} 与 {@code user_id} 两列，而跨租户撞号的收场是<b>响亮</b>的。
+     *
+     * <p>顺序：① 真框架在 A（我）的会话上把一次调用挂起来，走<b>真轮询器</b>让它先收尾；
+     * ② 同一个 {@code toolCallId} 落到 B 的回合里——这一问 {@code (id, B)} 问不出行
+     * （少绑了归属就会借到 A 的行、既不开卡也不报错），于是 {@code openCard} 按 B 新开一行，
+     * 而 {@code uk_tool_call} 是全局单列键 ⇒ 那一次 insert 撞 1062 ⇒
+     * 轮询器把 B 那条任务收成 {@code FAILED}，{@code error} 里带着原话。
+     *
+     * <p>这一条同时是"归属漏绑就会静默借行"的反证：借行发生的话，B 的任务会是 SUCCEEDED、
+     * 这个 id 仍然只有 1 行、而 B 名下压根没有行——三条都反着。
+     */
+    @Test
+    void 两个坐标真落到两列而跨租户撞号在真库上落成FAILED() throws Exception {
+        Capture sql = capture(PendingConfirmMapper.class, true);
+        Capture poller = capture(TaskPoller.class, false);
+        String toolCallId = "tc-t11-collide-" + System.nanoTime();
+
+        when(modelFactory.create(any())).thenReturn(new ScriptedModels(round ->
+            proposal(toolCallId, Map.of("age", 33, "expect_age", scene.age()))));
+        AgentTask turnA = taskQueue.enqueue(scene.agentId(), scene.userId(), scene.conversationId(),
+            scene.triggerSeq());
+        taskIds.add(turnA.getId());
+        runThroughPoller(turnA.getId(), TaskStates.SUCCEEDED);
+        PendingConfirm mine = pendingMapper.selectByToolCallId(toolCallId, scene.userId());
+        assertThat(mine).as("A 名下行没落出来，第二步就没得撞").isNotNull();
+        pendingIds.add(mine.getId());
+        String myCard = mine.getMessageId();
+
+        Scene other = otherScene(41);
+        when(modelFactory.create(any())).thenReturn(new ScriptedModels(round ->
+            proposal(toolCallId, Map.of("age", 42, "expect_age", 41))));
+        AgentTask turnB = taskQueue.enqueue(other.agentId(), other.userId(), other.conversationId(),
+            other.triggerSeq());
+        taskIds.add(turnB.getId());
+        runThroughPoller(turnB.getId(), TaskStates.FAILED);
+
+        String error = scalar("SELECT error FROM cue_task WHERE id = ?", turnB.getId());
+        assertThat(error).contains("Duplicate entry").contains("uk_tool_call");
+        assertThat(pendingMapper.selectByToolCallId(toolCallId, OTHER_USER_ID))
+            .as("B 没借到 A 的行——这一问问不出行才走到后面那次 insert").isNull();
+        assertThat(count("SELECT COUNT(*) FROM cue_pending_confirm WHERE tool_call_id = ?", toolCallId)).isEqualTo(1);
+        assertThat(ledgerStatus(mine.getId())).as("A 那一行原样").isEqualTo(ConfirmStates.PENDING);
+        assertThat(scalar("SELECT message_id FROM cue_pending_confirm WHERE id = ?", mine.getId())).isEqualTo(myCard);
+        assertThat(messageWriter.messages().countDocuments(new Document("conversationId",
+            new ObjectId(other.conversationId())).append("type", "AUTHORIZATION")))
+            .as("B 的会话里一张卡都没开出来：响亮失败而不是给他一张指着别人参数的卡").isZero();
+        assertThat(poller.appender().list)
+            .anyMatch(event -> event.getFormattedMessage().contains("任务执行失败"));
+        String select = statement(sql, "cue_pending_confirm WHERE tool_call_id = ?");
+        assertThat(select.substring(select.lastIndexOf("WHERE")))
+            .contains("tool_call_id").contains("user_id");
+        assertThat(select).contains(toolCallId + "(String), " + OTHER_USER_ID + "(Long)");
+
+        System.out.println("PersonaConfirmLiveTest[t9-collision] B 的任务=" + taskShape(other.conversationId())
+            + " 这个 id 的全部行=" + query("SELECT id, user_id, status FROM cue_pending_confirm WHERE tool_call_id = ?",
+            toolCallId) + " 那条问=" + select);
+    }
+
+    /**
+     * Task 10 那笔账之一（派发补充 §4 第 5 条）：{@code selectExpiredPending(now)} 真只收到点的行，
+     * 而 {@code DATETIME(3)} 存进取出与 Java 侧时钟对得上。
+     *
+     * <p>种三行：{@code now-1min} 的 PENDING、{@code now+1min} 的 PENDING、
+     * {@code now-2min} 但<b>已终态</b>的那一行（{@code status='PENDING'} 那半个谓词也要在真表上被看见）。
+     *
+     * <p>{@code DATETIME(3)} 的比较按毫秒精确相等，所以种下去的时刻先 {@code truncatedTo(MILLIS)}：
+     * 带微秒的值进 DATETIME(3) 会被 MySQL 舍到毫秒，那时"精确相等"量的就不再是时钟而是舍入规则。
+     * 整点后移一个时区（连接池换了不带 {@code connection-init-sql} 的那条路、或有人改了
+     * {@code palink.time-zone}）会让这条立刻红——这正是这笔账要能在真库上钉住的东西。
+     */
+    @Test
+    void 到期那一条查询只收到点的行而DATETIME3与Java时钟存取一致() throws Exception {
+        LocalDateTime now = LocalDateTime.now().truncatedTo(ChronoUnit.MILLIS);
+        PendingConfirm due = seedLedger(scene, "tc-t10-due-" + System.nanoTime(), "",
+            ConfirmStates.PENDING, now.minusMinutes(1));
+        PendingConfirm future = seedLedger(scene, "tc-t10-future-" + System.nanoTime(), "",
+            ConfirmStates.PENDING, now.plusMinutes(1));
+        PendingConfirm dueButTerminal = seedLedger(scene, "tc-t10-terminal-" + System.nanoTime(), "",
+            ConfirmStates.PENDING, now.minusMinutes(2));
+        assertThat(pendingMapper.toTerminal(dueButTerminal.getId(), ConfirmStates.ALLOWED, now)).isEqualTo(1);
+
+        List<PendingConfirm> picked = pendingMapper.selectExpiredPending(LocalDateTime.now());
+
+        assertThat(picked).as("只该收到那一条到点且仍未决的行")
+            .extracting(PendingConfirm::getId).containsExactly(due.getId());
+        assertThat(storedExpiresAt(due.getId())).as("now-1min 存进去再取出来必须还是那一刻（整体偏移就红）")
+            .isEqualTo(due.getExpiresAt());
+        assertThat(storedExpiresAt(future.getId())).isEqualTo(future.getExpiresAt());
+        assertThat(storedExpiresAt(future.getId())).isAfter(LocalDateTime.now());
+        assertThat(storedExpiresAt(due.getId())).isBefore(LocalDateTime.now());
+
+        System.out.println("PersonaConfirmLiveTest[t10-expiry] 时钟 JVM=" + java.util.TimeZone.getDefault().getID()
+            + " session_tz=" + scalar("SELECT @@session.time_zone") + " 库 NOW(3)=" + scalar("SELECT NOW(3)")
+            + " Java now=" + now + " 存进取出 due=" + storedExpiresAt(due.getId())
+            + " future=" + storedExpiresAt(future.getId()) + " 被选中=" + picked.size());
+    }
+
+    /**
+     * Task 10 那笔账之二：入队前那一条 {@code expireStale} 的查询<b>真的不带</b> TTL 条件——
+     * 整条会话一起收是它的语义（回收器不是，那条走 {@code expireRow}）。
+     *
+     * <p>所以要看见的是：一张刚开出来 30 分钟才到点的卡 + 一行离到点还有 24 小时的残留行，
+     * 两条都被同一次调用收掉；而<b>另一条会话</b>里哪怕早就到点的行也不被牵连（会话与归属两个条件都在）。
+     * 作废不入队也在这里读回来。
+     */
+    @Test
+    void 整会话作废那条查询真不带TTL条件() throws Exception {
+        Capture sql = capture(PendingConfirmMapper.class, true);
+        PendingConfirm parked = park(scene, "tc-t10-stale-card-" + System.nanoTime(),
+            Map.of("age", 33, "expect_age", scene.age()));
+        PendingConfirm farFuture = seedLedger(scene, "tc-t10-stale-far-" + System.nanoTime(), "",
+            ConfirmStates.PENDING, LocalDateTime.now().plusHours(24));
+        Scene elsewhere = seedScene(SEED_USER_ID, 30);
+        PendingConfirm otherConversation = seedLedger(elsewhere, "tc-t10-stale-elsewhere-" + System.nanoTime(), "",
+            ConfirmStates.PENDING, LocalDateTime.now().minusMinutes(5));
+
+        int expired = confirmService.expireStale(scene.conversationId(), scene.userId());
+
+        assertThat(expired).as("这一会话里挂着的两条都算，一条不落").isEqualTo(2);
+        assertThat(ledgerStatus(parked.getId())).isEqualTo(ConfirmStates.EXPIRED);
+        assertThat(ledgerStatus(farFuture.getId()))
+            .as("离到点还有 24 小时也被一起收——这就是「不带 TTL 条件」本体").isEqualTo(ConfirmStates.EXPIRED);
+        assertThat(ledgerStatus(otherConversation.getId()))
+            .as("另一条会话里早就到点的行不归它管").isEqualTo(ConfirmStates.PENDING);
+        assertThat(cardStatus(parked.getMessageId())).isEqualTo(ConfirmStates.EXPIRED);
+        assertThat(resumeTaskCount(parked.getId(), farFuture.getId())).as("作废不入队").isZero();
+        String select = statement(sql, "FROM cue_pending_confirm WHERE");
+        // 认的是 WHERE 那一段：MyBatis-Plus 的 SELECT 列清单里本来就有 expires_at 这一列，
+        // 拿整条语句去说"不带 TTL"量的就不是谓词了（这一点在本仓是同一面墙：条件在 WHERE 里才叫条件）
+        String where = select.substring(select.lastIndexOf("WHERE"));
+        assertThat(where).as("那条整会话查询的谓词里压根不该有 expires_at——它就是不过期也一起收")
+            .doesNotContain("expires_at");
+        assertThat(where).contains("conversation_id").contains("user_id").contains("status");
+
+        System.out.println("PersonaConfirmLiveTest[t10-expire-stale] 会话全部行=" + ledgerShape(scene.conversationId())
+            + " 另一条会话=" + ledgerShape(elsewhere.conversationId()) + " 那条查询=" + select);
+    }
+
+    /**
+     * Task 10 那笔账之三：回收器那一行汇总 INFO 在真行上数得对。
+     *
+     * <p>五种形状同时在场上，就是为了让"扫到 3 / 覆盖 2 条会话 / 作废 3 / 失败 0"这四个数
+     * 每一个都只有一种解释：
+     * ① 真卡片一张（手动挪到已到期）；② 空串 {@code message_id} 的残留行（只翻账本，
+     * 而且<b>不许</b>留"没能置灰"那句 INFO——短路排在读卡片之前）；
+     * ③ 另一条会话里、message_id 合法却读不到消息的行（翻账本 + 那一句 INFO 恰好一次）；
+     * ④ 未到点的 PENDING（扫描不许碰）；⑤ 早到点却已终态的行（扫描不许再收第二遍）。
+     */
+    @Test
+    void 回收器那行汇总在真库上数得对() throws Exception {
+        Capture reaper = capture(ConfirmReaper.class, false);
+        Capture service = capture(ConfirmService.class, false);
+        LocalDateTime now = LocalDateTime.now().truncatedTo(ChronoUnit.MILLIS);
+        PendingConfirm cardRow = park(scene, "tc-t10-reap-card-" + System.nanoTime(),
+            Map.of("age", 33, "expect_age", scene.age()));
+        pushExpiresAt(cardRow.getId(), now.minusMinutes(1));
+        PendingConfirm blankRow = seedLedger(scene, "tc-t10-reap-blank-" + System.nanoTime(), "",
+            ConfirmStates.PENDING, now.minusMinutes(1));
+        Scene second = seedScene(SEED_USER_ID, 30);
+        PendingConfirm ghostRow = seedLedger(second, "tc-t10-reap-ghost-" + System.nanoTime(),
+            new ObjectId().toHexString(), ConfirmStates.PENDING, now.minusMinutes(1));
+        PendingConfirm notDue = seedLedger(scene, "tc-t10-reap-notdue-" + System.nanoTime(), "",
+            ConfirmStates.PENDING, now.plusMinutes(10));
+        PendingConfirm terminal = seedLedger(scene, "tc-t10-reap-terminal-" + System.nanoTime(), "",
+            ConfirmStates.ALLOWED, now.minusMinutes(3));
+
+        confirmReaper.sweep();
+
+        assertThat(ledgerStatus(cardRow.getId())).isEqualTo(ConfirmStates.EXPIRED);
+        assertThat(ledgerStatus(blankRow.getId())).isEqualTo(ConfirmStates.EXPIRED);
+        assertThat(ledgerStatus(ghostRow.getId())).isEqualTo(ConfirmStates.EXPIRED);
+        assertThat(ledgerStatus(notDue.getId())).as("没到点的不归它收").isEqualTo(ConfirmStates.PENDING);
+        assertThat(ledgerStatus(terminal.getId())).as("已终态的不再收第二遍").isEqualTo(ConfirmStates.ALLOWED);
+        assertThat(cardStatus(cardRow.getMessageId())).isEqualTo(ConfirmStates.EXPIRED);
+        String summary = lastLog(reaper, "未决授权回收");
+        assertThat(summary).contains("扫到 3 行到期未决").contains("覆盖 2 条会话")
+            .contains("作废 3 行").contains("失败 0 行");
+        List<String> ungreyed = messagesContaining(service, "没能置灰");
+        assertThat(ungreyed).as("只有③那一行该留这句 INFO（②是空串，短路在读卡片之前）").hasSize(1);
+        assertThat(ungreyed.get(0)).contains(String.valueOf(ghostRow.getId()));
+        assertThat(resumeTaskCount(cardRow.getId(), blankRow.getId(), ghostRow.getId())).isZero();
+
+        System.out.println("PersonaConfirmLiveTest[t10-reaper] " + summary
+            + " 卡片置灰=" + cardStatus(cardRow.getMessageId()) + " 未置灰INFO=" + ungreyed
+            + " 两条会话=" + ledgerShape(scene.conversationId()) + " / " + ledgerShape(second.conversationId()));
+    }
+
+    /**
+     * brief 的第 4 条用例（part A 没认领的那条）：一张没人答的卡不许把会话冻住。
+     *
+     * <p>走的是<b>真钩子</b> {@code ConversationServiceImpl#appendUserMessage}——USER 回合唯一的入队点，
+     * 它把"先 {@code expireStale} 再 {@code enqueue}"放在同一个 try 里。这里不直接调
+     * {@code confirmService.expireStale}：那条只是钩子里的第一步，冻结核验要量的恰恰是
+     * "顺序写反 / 少调一步"时框架那条路会不会炸（spec 附录 A#2）。
+     *
+     * <p>然后真把那个新回合跑完：这才是"会话没冻住"——新消息进得来、旧卡置灰、下一句回得来，
+     * 而框架那句"有 ASKING 却没带 ConfirmResult"的 {@code IllegalStateException} 一次都没出现。
+     */
+    @Test
+    void 有未决卡时新用户消息进得来而旧卡被作废() throws Exception {
+        Capture cardLogs = capture(ConfirmService.class, false);
+        String toolCallId = "tc-t11-freeze-" + System.nanoTime();
+        PendingConfirm row = park(scene, toolCallId, Map.of("age", 33, "expect_age", scene.age()));
+        int tasksBefore = count("SELECT COUNT(*) FROM cue_task WHERE conversation_id = ?", scene.conversationId());
+
+        // 这一步本身就是那条"不许抛"的调用：钩子里的顺序写反（先 enqueue 后 expireStale）或少调一步时，
+        // 框架那句 IllegalStateException / 守卫那句失败会从这一句传出来，用例当场红在这里。
+        MessageVO accepted = conversationService.appendUserMessage(scene.userId(), scene.conversationId(),
+            "TEXT", "先别改了，聊点别的");
+
+        assertThat(accepted.getSeq()).as("新消息真的落了号、真的进了会话").isNotNull();
+        assertThat(ledgerStatus(row.getId())).as("旧卡在这一问里被作废").isEqualTo(ConfirmStates.EXPIRED);
+        assertThat(cardStatus(row.getMessageId())).isEqualTo(ConfirmStates.EXPIRED);
+        assertThat(count("SELECT COUNT(*) FROM cue_task WHERE conversation_id = ?", scene.conversationId()))
+            .as("作废不入队，多出来的那一条只能是新消息自己的任务").isEqualTo(tasksBefore + 1);
+        long newTaskId = Long.parseLong(scalar(
+            "SELECT id FROM cue_task WHERE conversation_id = ? AND trigger_type = ? AND seq = ?",
+            scene.conversationId(), TaskTrigger.USER, accepted.getSeq()));
+        taskIds.add(newTaskId);
+
+        when(modelFactory.create(any())).thenReturn(new ScriptedModels(round -> text("好，那我先不动设定")));
+        // 这一句直接跑：抛出来就是本用例要红的那个红（框架那句"有 ASKING 却没带 ConfirmResult"的
+        // IllegalStateException 会原样从这儿出来），不需要再包一层断言
+        runner.run(taskMapper.selectById(newTaskId));
+        assertThat(lastMessageOfType(scene, "TEXT").getString("content")).isEqualTo("好，那我先不动设定");
+
+        // 那张已作废的卡此后再点：decide 认它是终态，安静退回（既不动账本也不排恢复任务，
+        // 那句"已是终态，忽略这次表态"的 INFO 就是它在服务端留下的唯一痕迹）
+        confirmService.decide(scene.userId(), toolCallId, true);
+        assertThat(ledgerStatus(row.getId())).isEqualTo(ConfirmStates.EXPIRED);
+        assertThat(resumeTaskCount(row.getId())).isZero();
+        assertThat(messagesContaining(cardLogs, "已是终态")).as("终态行点不动这件事要在服务端查得到").hasSize(1);
+
+        System.out.println("PersonaConfirmLiveTest[no-freeze] 旧行=" + ledgerShape(scene.conversationId())
+            + " 新消息seq=" + accepted.getSeq() + " 任务=" + taskShape(scene.conversationId())
+            + " 会话格长度=" + persistedState(scene.sessionKey()).length());
+    }
+
+    /**
+     * 派发补充 §4 第 6 条：<b>只测量</b>一次模型回复里挂两个 {@code agent_update_persona} 时框架真实做了什么。
+     *
+     * <p>这里刻意<b>不</b>把任何"应该怎样"写进断言——判由控制器下。断言只留三处事实锚点
+     * （两张卡都开出来了、两个 id 都在状态里、每一次 {@code run} 都没抛），
+     * 其余全部打成可核对的证据行：账本每一行的状态、卡片每一张的 status、{@code cue_agent} 四列、
+     * {@code cue_task} 全部行、状态那一格里 asking 出现的次数、脚本模型被问了几次。
+     *
+     * <p>要回答的四个问题是（按输出的三段读）：① 一次回两个提议时是不是开出两张卡；
+     * ② 答第一张时框架那一轮跑了什么（批准的那块到底跑没跑、兄弟那块是不是仍挂起、
+     * {@code extractPendingToolCalls} 与 {@code runToolBatch} 的真实顺序）；③ 答第二张之后是不是两个都执行了。
+     */
+    @Test
+    void 一次回两个提议时框架真实做了什么只测量不定性() throws Exception {
+        Map<String, Object> argsFirst = Map.of("age", 33, "expect_age", scene.age());
+        Map<String, Object> argsSecond = Map.of("likes", "手冲咖啡,深夜写代码",
+            "expect_likes", String.valueOf(personaColumns(scene.agentId()).get("likes")));
+        String first = "tc-t11-two-a-" + System.nanoTime();
+        String second = "tc-t11-two-b-" + System.nanoTime();
+        Capture runnerLogs = capture(AgentReplyService.class, false);
+        Capture cardLogs = capture(ConfirmService.class, false);
+
+        ScriptedModels turn = new ScriptedModels(round -> round == 1
+            ? twoProposals(Map.entry(first, argsFirst), Map.entry(second, argsSecond))
+            : text("两个都想改"));
+        when(modelFactory.create(any())).thenReturn(turn);
+        AgentTask parkTask = taskQueue.enqueue(scene.agentId(), scene.userId(), scene.conversationId(),
+            scene.triggerSeq());
+        taskIds.add(parkTask.getId());
+        runner.run(parkTask);
+
+        List<PendingConfirm> rows = pendingMapper.selectList(Wrappers.<PendingConfirm>lambdaQuery()
+            .in(PendingConfirm::getToolCallId, List.of(first, second)));
+        rows.forEach(row -> pendingIds.add(row.getId()));
+        // 事实锚点①：一次回两个提议，账上就是两行、会话里就是两张卡（openCard 那一问是按 id 各问一次）
+        assertThat(rows).extracting(PendingConfirm::getToolCallId).containsExactlyInAnyOrder(first, second);
+        assertThat(persistedState(scene.sessionKey())).contains(first).contains(second);
+        System.out.println("PersonaConfirmLiveTest[multi-card][① 挂起后] 模型被问=" + turn.calls.get()
+            + " 账本=" + ledgerShape(scene.conversationId())
+            + " 任务=" + taskShape(scene.conversationId())
+            + " agent=" + personaColumns(scene.agentId())
+            + " 卡片状态=" + rows.stream().map(r -> cardStatus(r.getMessageId())).toList()
+            + " 状态里asking次数=" + countOccur(persistedState(scene.sessionKey()), "asking")
+            + " 挂起日志=" + messagesContaining(runnerLogs, "本轮挂起等确认")
+            + " 复用日志=" + messagesContaining(cardLogs, "已经有账本行"));
+
+        // ② 只答第一张（answerOneCard 把"表态 + 跑恢复轮 + 如实记下收场"合成一段，抛出去的东西是证据不是失败）
+        System.out.println("PersonaConfirmLiveTest[multi-card][② 答第一张] "
+            + answerOneCard(rows, first, "第一张答完了")
+            + " 账本=" + ledgerShape(scene.conversationId())
+            + " 任务=" + taskShape(scene.conversationId())
+            + " agent=" + personaColumns(scene.agentId())
+            + " 卡片数=" + messageCount(scene, "AUTHORIZATION")
+            + " 状态里asking次数=" + countOccur(persistedState(scene.sessionKey()), "asking")
+            + " 挂起日志=" + messagesContaining(runnerLogs, "本轮挂起等确认")
+            + " 复用日志=" + messagesContaining(cardLogs, "已经有账本行"));
+
+        // ③ 再答第二张
+        System.out.println("PersonaConfirmLiveTest[multi-card][③ 答第二张] "
+            + answerOneCard(rows, second, "第二张也答完了")
+            + " 账本=" + ledgerShape(scene.conversationId())
+            + " 任务=" + taskShape(scene.conversationId())
+            + " agent=" + personaColumns(scene.agentId())
+            + " 卡片数=" + messageCount(scene, "AUTHORIZATION")
+            + " 状态里asking次数=" + countOccur(persistedState(scene.sessionKey()), "asking")
+            + " 挂起日志=" + messagesContaining(runnerLogs, "本轮挂起等确认")
+            + " 恢复日志=" + messagesContaining(runnerLogs, "恢复挂起的调用"));
+    }
+
+    /**
+     * 多卡测量用的一小段："答某一张 → 把 {@code decide} 排出来的恢复任务跑掉 → 如实记下它到底跑到哪儿"。
+     *
+     * <p>抛出去的东西记进证据行而不是判失败：这条用例是<b>测量</b>，"该不该这样收场"由控制器判
+     * （派发补充 §4 第 6 条）。包括三种都要看得见的收场：decide 自己退回来（那一块已经不是 PENDING）、
+     * 压根没排出恢复任务、恢复轮跑到一半抛。
+     *
+     * @param rows        ① 那一段读回来的账本行
+     * @param toolCallId  这次答哪一块
+     * @param replyText   恢复轮脚本模型的定稿正文
+     * @return 一段可核对的证据（表态前后的状态、恢复任务条数、跑完还是抛出、模型被问几次与上下文条数）
+     * @throws SQLException 读账本/任务读不到——那是环境问题
+     */
+    private String answerOneCard(List<PendingConfirm> rows, String toolCallId, String replyText)
+        throws SQLException {
+        long pendingId = idOf(rows, toolCallId);
+        String before = ledgerStatus(pendingId);
+        String decideOutcome = "decide 正常返回";
+        try {
+            confirmService.decide(scene.userId(), toolCallId, true);
+        }
+        catch (RuntimeException ex) {
+            decideOutcome = "decide 抛出 " + ex.getClass().getName() + "：" + ex.getMessage();
+        }
+        String after = ledgerStatus(pendingId);
+        int taskCount = resumeTaskCount(pendingId);
+        ScriptedModels resume = new ScriptedModels(round -> text(replyText));
+        String runOutcome = "没有恢复任务可跑";
+        if (taskCount == 1) {
+            AgentTask task = taskMapper.selectOne(Wrappers.<AgentTask>lambdaQuery()
+                .eq(AgentTask::getPendingConfirmId, pendingId)
+                .eq(AgentTask::getUserId, scene.userId()));
+            taskIds.add(task.getId());
+            when(modelFactory.create(any())).thenReturn(resume);
+            try {
+                runner.run(task);
+                runOutcome = "恢复轮跑完";
+            }
+            catch (RuntimeException ex) {
+                runOutcome = "恢复轮抛出 " + ex.getClass().getName() + "：" + ex.getMessage();
+            }
+        }
+        else if (taskCount > 1) {
+            runOutcome = "恢复任务有 " + taskCount + " 条（不是一条），这里不猜它为什么";
+        }
+        return "表态前=" + before + " " + decideOutcome + " 表态后=" + after
+            + " 恢复任务条数=" + taskCount + " " + runOutcome
+            + " 恢复轮模型被问=" + resume.calls.get() + " 次 上下文条数=" + sizes(resume);
+    }
+
+    /**
+     * @param text 要数的串
+     * @param needle 被数的片段
+     * @return 出现次数（多卡那条要看状态里还挂着几个 asking）
+     */
+    private static int countOccur(String text, String needle) {
+        int n = 0;
+        for (int i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + needle.length())) {
+            n++;
+        }
+        return n;
+    }
+
+    /**
+     * @param target 哪套场景
+     * @param type   消息类型
+     * @return 这条会话里该类型消息的条数
+     */
+    private long messageCount(Scene target, String type) {
+        return messageWriter.messages().countDocuments(new Document("conversationId",
+            new ObjectId(target.conversationId())).append("type", type));
+    }
+
+    /**
+     * @param capture 接管现场
+     * @param contains 关键字
+     * @return 含该关键字的日志原文列表（顺序即发生顺序）
+     */
+    private static List<String> messagesContaining(Capture capture, String contains) {
+        List<String> hit = new ArrayList<>();
+        for (ILoggingEvent event : capture.appender().list) {
+            if (event.getFormattedMessage().contains(contains)) {
+                hit.add(event.getFormattedMessage());
+            }
+        }
+        return hit;
+    }
+
+    /**
+     * @param capture 接管现场
+     * @param contains 关键字
+     * @return 最后一条含该关键字的日志（回收器那句汇总就靠它取）
+     */
+    private static String lastLog(Capture capture, String contains) {
+        List<String> hit = messagesContaining(capture, contains);
+        assertThat(hit).as("没抓到含「" + contains + "」的日志").isNotEmpty();
+        return hit.get(hit.size() - 1);
+    }
+
+    /**
+     * @param rows {@link #twoProposals} 之后读回来的账本行
+     * @param toolCallId 要哪一块
+     * @return 那一块的账本 id
+     */
+    private static long idOf(List<PendingConfirm> rows, String toolCallId) {
+        return rows.stream().filter(row -> toolCallId.equals(row.getToolCallId())).findFirst()
+            .orElseThrow(() -> new AssertionError("账上没有这一块：" + toolCallId)).getId();
+    }
+
+
+    /**
+     * @param model 脚本模型
+     * @return 每次被调用时框架递进去的上下文条数（多卡测量要看的是"第二次的上下文里有没有第一批的工具结果"）
+     */
+    private static List<Integer> sizes(ScriptedModels model) {
+        List<Integer> sizes = new ArrayList<>();
+        for (List<io.agentscope.core.message.Msg> round : model.rounds) {
+            sizes.add(round.size());
+        }
+        return sizes;
+    }
+
+    /**
+     * 一条 {@code cue_pending_confirm} 的行形状（撞键那一条要"另一归属、同 id"的一行去插）。
+     *
+     * @param target     挂在谁的场景上
+     * @param toolCallId 那个 id
+     * @param messageId  卡片消息 id（空串=残留行）
+     * @param status     状态
+     * @param expiresAt  到期时刻
+     * @return 只<b>没插</b>的那一行
+     */
+    private PendingConfirm ledgerTemplate(Scene target, String toolCallId, String messageId, String status,
+                                         LocalDateTime expiresAt) {
+        PendingConfirm row = new PendingConfirm();
+        row.setConversationId(target.conversationId());
+        row.setAgentId(target.agentId());
+        row.setUserId(target.userId());
+        row.setToolCallId(toolCallId);
+        row.setToolName(AgentPermissions.PERSONA_TOOL);
+        row.setProposed(JSONUtil.toJsonStr(Map.of("id", toolCallId, "name", AgentPermissions.PERSONA_TOOL,
+            "input", Map.of("age", 42))));
+        row.setStatus(status);
+        row.setMessageId(messageId);
+        row.setExpiresAt(expiresAt);
+        return row;
+    }
+
+    /**
      * 只为把证据行缩到看得境：状态全文里第一条提到 {@code expect_mismatch} 的那一段。
      *
      * @param state 状态 JSON 全文
@@ -608,6 +1694,9 @@ class PersonaConfirmLiveTest {
      */
     @AfterEach
     void cleanUp() throws SQLException {
+        // 先把日志接管还原（level、additive、appender 三样）：DEBUG 压给 mapper 之后不留回去，
+        // 后面每一个测试类都会把自己的 SQL 也吐进控制台，那就是"新噪音"。
+        releaseCaptures();
         for (ObjectId id : seededConversations) {
             messageWriter.messages().deleteMany(new Document("conversationId", id));
             messageWriter.conversations().deleteOne(eq("_id", id));
