@@ -210,8 +210,11 @@ public class ConversationServiceImpl implements ConversationService {
         // 先作废这条会话里没人表过态的授权，再入队（不变式与理由写在 ConfirmService#expireStale）。
         // 顺序反了就是"用户发了条新消息，结果这一条和上一条都跑不了"：普通回合会清状态槽，
         // 那条未决的 ASKING 于是静默失效，而账上的 PENDING 永远不会有人应答。
-        confirmService.expireStale(conversationId, userId);
+        // 这一步放在同一个 try 里：它每行要碰 Mongo 两次（读卡片 + findOneAndUpdate），Mongo 抖动是
+        // 活失败面，掉在 catch 之外就成了"客户端吃了 500、服务端一句可查的都没有"。失败仍然照旧传出
+        // （不吞、不重试），catch 只负责说清是哪一段——两段都可能抛，那句话必须分得开。
         try {
+            confirmService.expireStale(conversationId, userId);
             // 不再直接 submit 线程池：入队由 cue_task 管串行与重启不丢（spec §4）
             taskQueue.enqueue(conversation.getLong("agentId"), userId, conversationId, seq);
         }
@@ -219,7 +222,10 @@ public class ConversationServiceImpl implements ConversationService {
             // Mongo 已经落了这条 USER 消息，MySQL 却没接住对应的任务：这条消息永远不会有回复。
             // 异常照旧往上抛（客户端拿到 500，不能假装成功），但必须把定位那一行的两个键打进日志——
             // 没有它，事后连"丢的是哪一条"都查不出来（两个存储之间没有事务，这是既有形状，见 Task 13/16 的补偿讨论）。
-            log.error("入队失败，消息已写进 Mongo 但没有回复任务 conversationId={} seq={}", conversationId, seq, ex);
+            // 可能是这两段中的<b>任何一段</b>抛的（先作废未决授权、再入队），栈顶说清是哪一个；
+            // 只写"入队失败"会把作废那一步的 Mongo 失败误报成 MySQL 那一步。
+            log.error("新消息已写进 Mongo，但随后的两步之一失败（先作废这条会话的未决授权、再入队回复任务），"
+                + "这条消息没有回复 conversationId={} seq={}", conversationId, seq, ex);
             throw ex;
         }
         return toMessageVO(doc);

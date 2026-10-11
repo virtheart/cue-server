@@ -54,6 +54,9 @@ class TaskPollerSchedulingTest {
     /** 未决授权回收器（Task 10）的同一个形状的旋钮：卡的时限本身在 {@code ConfirmPolicy}，不在这里。 */
     private static final String CONFIRM_REAPER_INTERVAL_KEY = "palink.confirm.reaper-interval-ms";
 
+    /** 上面那一行的环境变量名：与同级 {@code SANDBOX_REAPER_INTERVAL_MS} 同形，不调镜像就能改间隔。 */
+    private static final String CONFIRM_REAPER_ENV_VAR = "PALINK_CONFIRM_REAPER_INTERVAL_MS";
+
     /** 停轮询的写法：首轮推迟一天，比任何一次测试跑的都久。 */
     private static final String DEFUSE = POLL_INITIAL_DELAY_KEY + "=86400000";
 
@@ -146,6 +149,10 @@ class TaskPollerSchedulingTest {
      * <p>默认值也要钉：这个旋钮管的是"没人表态的卡最坏挂多久"，占位符里的 {@code :60000} 是它在
      * yaml 那一行被人删掉时唯一还生效的值——那一行删了不会报错，只会静默变成"每分钟扫一次开发库"
      * 或"退成别的数"，与 {@link #回收器的首轮与间隔读的是yaml里同一个键()} 钉的是同一类事故。
+     *
+     * <p>yaml 那一行本身必须是<b>带默认值的环境占位</b>（{@code ${PALINK_CONFIRM_REAPER_INTERVAL_MS:60000}}），
+     * 与同级 {@code palink.sandbox.*} 那三条同形：裸写 {@code 60000} 的话调这个间隔要重打镜像，
+     * 而注解里的 {@code :60000} 只是那一行被删掉时的兜底、不是运维的旋钮。
      */
     @Test
     void 未决授权回收器有间隔且默认一分钟() throws NoSuchMethodException {
@@ -157,8 +164,12 @@ class TaskPollerSchedulingTest {
             .as("授权回收器的 initialDelayString 读的不是间隔那个键").containsExactly(CONFIRM_REAPER_INTERVAL_KEY);
         assertThat(placeholderKeys(scheduled.fixedDelayString()))
             .as("授权回收器的 fixedDelayString 读的不是间隔那个键").containsExactly(CONFIRM_REAPER_INTERVAL_KEY);
-        assertThat(propertiesFromYaml()).as("yaml 里没有授权回收器那一行：占位符会静默退回注解里的默认值")
+        Map<String, Object> yaml = propertiesFromYaml();
+        assertThat(yaml).as("yaml 里没有授权回收器那一行：占位符会静默退回注解里的默认值")
             .containsKeys(CONFIRM_REAPER_INTERVAL_KEY);
+        assertThat(String.valueOf(yaml.get(CONFIRM_REAPER_INTERVAL_KEY)))
+            .as("yaml 那一行退成裸数就只能重打镜像才能调间隔：它得是带默认值的环境占位")
+            .isEqualTo("${" + CONFIRM_REAPER_ENV_VAR + ":60000}");
     }
 
     @Test

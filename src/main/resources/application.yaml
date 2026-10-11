@@ -100,4 +100,4 @@ palink:
     poll-interval-ms: ${SANDBOX_POLL_INTERVAL_MS:2000}
     reaper-interval-ms: ${SANDBOX_REAPER_INTERVAL_MS:60000}
   confirm:
-    reaper-interval-ms: 60000
+    reaper-interval-ms: ${PALINK_CONFIRM_REAPER_INTERVAL_MS:60000}

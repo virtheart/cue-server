@@ -319,6 +319,13 @@ public class ConfirmService {
     /**
      * 作废这条会话里所有还挂着的授权：翻账本 + 置灰卡片，两件事，到此为止。
      *
+     * <p><b>"整条会话一起收"这个语义只属于入队前那一条路径</b>：新消息进队列之前，这条会话里没答的卡
+     * 都该收场。回收器<b>不许</b>走这一条，它只作废自己扫到的那几行（{@link #expireRow}）——同一会话里
+     * 可以并存两张 {@code PENDING} 而它们的 {@code expires_at} 不同（一条回合同时挂两块之外还有这两条跨回合
+     * 路径：①恢复回合不经过入队前这个钩子，答一张卡时框架把没答的兄弟卡重新挂起、复用老的那一行与老的
+     * {@code expires_at}，而同一次恢复里模型还能再挂一张新卡；②这一问读 PENDING 与在跑那一轮写 PENDING
+     * 之间有读-后-做的窗口），整组收会把还没到点的那张提前置灰，而作废不入队 ⇒ 那张卡什么都不会恢复。
+     *
      * <p><b>不变式：任何普通回合的入队点都必须先调它</b>——{@code triggerType} 为
      * {@link TaskTrigger#USER} 的那一类，今天只有 {@code ConversationServiceImpl#appendUserMessage}
      * 一处（{@link TaskQueue#enqueue} 在全仓只有那一个调用点）。{@code TaskTrigger.TIMER} 与
@@ -360,8 +367,17 @@ public class ConfirmService {
      * 本来要点头的东西。
      *
      * <p>不加事务：这一条走的是"每一行各自 CAS"，逐行独立、失败可续（{@code ConfirmReaper} 下一轮
-     * 只会重新看见仍未决的那些）。入队前那条路径上不做 try/catch：真出现上面说的那一档，
-     * 异常照旧传出去（这条消息已经落 Mongo，但账没清之前它本来也不该入队）。
+     * 只会重新看见仍未决的那些，而已经翻成 {@code EXPIRED} 的行不回退）。
+     *
+     * <p><b>入队前那条路径是有 try 的</b>（与本轮之前那份注释相反，那条写错了）：调用方
+     * {@code ConversationServiceImpl#appendUserMessage} 把这一问与 {@link TaskQueue#enqueue} 放进<b>同一个
+     * 已有的 try</b> 里、排在 enqueue 之前，catch 负责留下一句"这两段之一抛的"再把异常原样传出去。
+     * 不要用"同一个 MySQL，够不着"来解释它：这一问每行要碰 <b>Mongo 两次</b>（{@link #readCard} 的那一趟
+     * {@code find}，与 {@code MessageWriter#updateAndPublish} 里那次 {@code findOneAndUpdate}——它对会话/
+     * 消息不存在直接抛 {@code IllegalStateException}，驱动超时也照往上抛），而 {@code enqueue} 只碰 MySQL。
+     * Mongo 抖动是活失败面。<b>但也不许改成在循环里 per-row catch</b>：那是把错误吞在热路径上，
+     * 留下的正是一行"账本已终态、卡片还挂着待确认"而服务端一句可查的都没有——响亮失败、让客户端重试
+     * 才是这条路径的收场（回收器那一侧的逐行 try 在 {@code ConfirmReaper} 里，不在这里）。
      *
      * @param conversationId 会话 id
      * @param userId         归属人；条件带着它，别替别人的会话清账
@@ -374,26 +390,51 @@ public class ConfirmService {
             .eq(PendingConfirm::getStatus, ConfirmStates.PENDING));
         int expired = 0;
         for (PendingConfirm row : stale) {
-            // 与用户同时表态时谁赢都行，但只能有一个动作落地：toTerminal 返回 0 就整条跳过
-            if (pendingMapper.toTerminal(row.getId(), ConfirmStates.EXPIRED, LocalDateTime.now()) == 0) {
-                continue;
+            if (expireRow(row)) {
+                expired++;
             }
-            expired++;
-            // 空串行不进去读卡片，也不记那句"没能置灰"：理由与那一档残留的形状见方法注释
-            if (StrUtil.isBlank(row.getMessageId())) {
-                continue;
-            }
-            Document card = readCard(row);
-            if (card == null) {
-                log.info("授权 {} 已作废但没能置灰那张卡：message_id={} 读不回卡片文档"
-                    + "（消息已不在会话里，或它带不出 seq）——端上会留下一张显示待确认的死卡，"
-                    + "点它会被 decide 按终态退回", row.getId(), row.getMessageId());
-                continue;
-            }
-            messageWriter.updateAndPublish(row.getConversationId(), row.getMessageId(),
-                withStatus(card, ConfirmStates.EXPIRED));
         }
         return expired;
+    }
+
+    /**
+     * 逐行的那一段作废动作：两个入口共用的本体（CAS 认领 → 改卡片 → 改不出去时留一行 INFO）。
+     *
+     * <p>这是"作废一行"的<b>唯一</b>一份实现：{@link #expireStale} 循环调用它（入队前那条路径，整条会话
+     * 一起收），{@code ConfirmReaper.sweep()} 对自己扫到的每一行调用它。抄两遍的话这两条迟早漂移，
+     * 而漂移的方向一定是"某一边少了一个残留形状"。
+     *
+     * <p>回收器请用这一条而不是 {@link #expireStale}：判据必须是"这一行是不是它扫到的那一行"，
+     * 否则一张 40 分钟后才到点的新卡会因为同会话里另一张 30 分钟到点的兄弟卡被提前置灰
+     * （两条可达路径写在 {@link #expireStale} 的方法注释里）。
+     *
+     * <p>这里<b>没有 catch</b>，是刻意的：{@code updateAndPublish} 抛出去时调用方必须知道
+     * （入队前那条路径要响亮失败让客户端重试；回收器那一侧的逐行 try 在 {@code ConfirmReaper} 里）。
+     * 也不回退已经翻动的行——这一条没有事务，逐行 CAS 就是它的持久性单位。
+     *
+     * @param row 要作废的那一行（回收器扫到的、或按会话读出来的那一条）
+     * @return {@code true} 表示这一行的账本由本次调用翻成 {@code EXPIRED}；
+     *         {@code false} 表示它已经不在 PENDING（用户同时表了态、或另一台实例抢先），整条跳过
+     */
+    public boolean expireRow(PendingConfirm row) {
+        // 与用户同时表态时谁赢都行，但只能有一个动作落地：toTerminal 返回 0 就整条跳过
+        if (pendingMapper.toTerminal(row.getId(), ConfirmStates.EXPIRED, LocalDateTime.now()) == 0) {
+            return false;
+        }
+        // 空串行不进去读卡片，也不记那句"没能置灰"：理由与那一档残留的形状见方法注释
+        if (StrUtil.isBlank(row.getMessageId())) {
+            return true;
+        }
+        Document card = readCard(row);
+        if (card == null) {
+            log.info("授权 {} 已作废但没能置灰那张卡：message_id={} 读不回卡片文档"
+                + "（消息已不在会话里，或它带不出 seq）——端上会留下一张显示待确认的死卡，"
+                + "点它会被 decide 按终态退回", row.getId(), row.getMessageId());
+            return true;
+        }
+        messageWriter.updateAndPublish(row.getConversationId(), row.getMessageId(),
+            withStatus(card, ConfirmStates.EXPIRED));
+        return true;
     }
 
     /**

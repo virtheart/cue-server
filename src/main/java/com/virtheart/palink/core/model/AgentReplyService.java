@@ -238,8 +238,10 @@ public class AgentReplyService implements AgentRunner {
      * {@code ConfirmResult references non-ASKING tool call ID}（{@code ReActAgent.java:1885-1890}）。
      * 现在两种都在递回框架<b>之前</b>被同一句 {@link IllegalStateException} 挡住，任务落 FAILED，
      * 日志自己说清是哪一次调用不见了。
-     * <b>它挡的是这一层能看见的症状，不是根因</b>："每个普通回合入队点都要先作废"（{@code TaskTrigger.TIMER}
-     * / {@code WEBHOOK} 已经声明了却还没有入队点）仍然归 Task 10 收口。
+     * <b>它挡的是这一层能看见的症状，不是根因</b>：根因那一条不变式（"任何普通回合的入队点都要先作废
+     * 这条会话的未决"）写在 {@code ConfirmService#expireStale} 与 {@code #expireRow} 的方法注释里，
+     * 今天唯一的入队点 {@code ConversationServiceImpl#appendUserMessage} 已经接上；
+     * {@code TaskTrigger.TIMER} / {@code WEBHOOK} 还没有入队点，出现时必须照那两句接。
      *
      * @param task  triggerType=CONFIRM 的任务
      * @param agent 当前档案
@@ -391,8 +393,11 @@ public class AgentReplyService implements AgentRunner {
      *
      * <p>它防的是<b>症状</b>，不是根因。真正会让挂起态消失的是"卡片还 PENDING 时又来了一个普通回合"
      * （Task 3 的裁定：那个回合清状态槽，挂起的调用随之失效）——收口的位置在"每个入队点入队前先作废"
-     * 那一侧，归 Task 10。本层不知道入队那一步，而 {@code TaskTrigger.TIMER} / {@code WEBHOOK}
-     * 已经声明了却还没有入队点：一条寄在别的文件某一行调用位置上的保证，这里不收。
+     * 那一侧，那条不变式现在由 {@code ConfirmService#expireStale}（入队前整条会话一起收）与
+     * {@code #expireRow}（回收器只作废扫到的那几行）的方法注释承接，唯一的入队点
+     * {@code ConversationServiceImpl#appendUserMessage} 已经接上。本层不知道入队那一步，而
+     * {@code TaskTrigger.TIMER} / {@code WEBHOOK} 还没有入队点：一条寄在别的文件某一行调用位置上的保证，
+     * 这里不收。
      *
      * <p>读的是本仓已经在用的公开口子 {@link AgentStateStore#getVersioned}（三个坐标与框架写的、
      * spy store 那组断言钉的是同一套：userId 取字符串、sessionId 就是会话 id、状态项名
