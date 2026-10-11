@@ -45,7 +45,6 @@ import org.springframework.beans.factory.annotation.Value;
 import reactor.core.publisher.Flux;
 
 import java.time.LocalDateTime;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
@@ -264,32 +263,31 @@ class AgentReplyServiceTest {
         }).when(iterable).into(any());
     }
 
-    /** 第一轮 tool_use（sandbox_exec）、第二轮正文的脚本化模型；顺带记下每轮看到的上下文。 */
-    private static final class ScriptedModel implements Model {
-
-        final AtomicInteger calls = new AtomicInteger();
-
-        final List<List<Msg>> rounds = new ArrayList<>();
-
-        @Override
-        public Flux<ChatResponse> stream(List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
-            rounds.add(messages);
-            if (calls.incrementAndGet() == 1) {
+    /**
+     * 第一轮 tool_use（sandbox_exec）、第二轮正文的脚本化模型；顺带记下每轮看到的上下文。
+     *
+     * <p>Task 11 Step 0 的搬迁：脚本原本是本类的私有内部类 {@code ScriptedModel}，整体搬进了
+     * {@link ScriptedModels}——门控端到端类（{@code PersonaConfirmLiveTest}）用的是
+     * {@code @Autowired} 的真 runner，拿不到私有内部类，只能经 Spring 的 bean 覆盖往
+     * {@code ModelFactory} 上装假模型。搬的只有"脚本改由构造传入"这一处形状：
+     * 两份回复的每一个字节（响应 id、工具名、参数、正文、finishReason）与断言要读的
+     * {@code calls}/{@code rounds} 都原样保留，本类的断言一条没改。
+     *
+     * @return 第 1 次调用发起一次 {@code sandbox_exec}、之后每次回那句正文的脚本模型
+     */
+    private static ScriptedModels execThenReply() {
+        return new ScriptedModels(round -> {
+            if (round == 1) {
                 Map<String, Object> args = Map.of("command", "python3 -c 'print(6*7)'");
                 ContentBlock toolUse = ToolUseBlock.builder().id("call-1").name("sandbox_exec")
                     .input(args).content(cn.hutool.json.JSONUtil.toJsonStr(args)).build();
-                return Flux.just(ChatResponse.builder().id("r1")
-                    .content(List.of(toolUse)).finishReason("tool_calls").build());
+                return ChatResponse.builder().id("r1")
+                    .content(List.of(toolUse)).finishReason("tool_calls").build();
             }
-            return Flux.just(ChatResponse.builder().id("r2")
+            return ChatResponse.builder().id("r2")
                 .content(List.of(TextBlock.builder().text("算出来了：42").build()))
-                .finishReason("stop").build());
-        }
-
-        @Override
-        public String getModelName() {
-            return "scripted";
-        }
+                .finishReason("stop").build();
+        });
     }
 
     /** 从不断言正文的脚本化模型：用来验"没有正文"那条路。 */
@@ -406,7 +404,7 @@ class AgentReplyServiceTest {
     @Test
     void 一轮任务里工具真被执行且正文写回会话() {
         stubHistory();
-        ScriptedModel model = new ScriptedModel();
+        ScriptedModels model = execThenReply();
         when(modelFactory.create(any())).thenReturn(model);
         Sandbox sandbox = running();
         when(lifecycle.acquire(3L, 1L, 7L)).thenReturn(sandbox);
@@ -466,11 +464,11 @@ class AgentReplyServiceTest {
         // 一个 store 喂给两个先后任务——和生产里"一个 Spring 单例 bean"同形
         AgentStateStore store = spy(new InMemoryAgentStateStore());
 
-        ScriptedModel firstTurn = new ScriptedModel();
+        ScriptedModels firstTurn = execThenReply();
         when(modelFactory.create(any())).thenReturn(firstTurn);
         service(store).run(task());
 
-        ScriptedModel secondTurn = new ScriptedModel();
+        ScriptedModels secondTurn = execThenReply();
         when(modelFactory.create(any())).thenReturn(secondTurn);
         service(store).run(task());
 
@@ -594,7 +592,7 @@ class AgentReplyServiceTest {
     @Test
     void 清状态槽失败也要在finally里停沙盒() {
         stubHistory();
-        when(modelFactory.create(any())).thenReturn(new ScriptedModel());
+        when(modelFactory.create(any())).thenReturn(execThenReply());
         Sandbox sandbox = running();
         when(lifecycle.currentFor(3L)).thenReturn(sandbox);
         AgentStateStore broken = spy(new InMemoryAgentStateStore());

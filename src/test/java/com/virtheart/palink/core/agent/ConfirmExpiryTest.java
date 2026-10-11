@@ -227,7 +227,7 @@ class ConfirmExpiryTest {
         assertThat(service.expireStale("c1", 7L)).isEqualTo(1);
 
         // 短路排在读卡片之前，而"没去读"这一步是下面那条日志断言真正抓到的：readCard 在
-        // ObjectId.isValid 那道门就返回 null（ConfirmService:418-421），它根本不会碰 messageWriter，
+        // ObjectId.isValid 那道门就返回 null（ConfirmService:457-460），它根本不会碰 messageWriter，
         // 所以只有"空串行不该走'卡片读不回来'那一支、不该留下那句 INFO"才判得出短路在不在。
         // verifyNoInteractions 一起留着：它挡的是"将来谁给空白 id 也调一次 updateAndPublish"。
         verifyNoInteractions(messageWriter);

@@ -82,7 +82,10 @@ class TaskPollerSchedulingTest {
         // 它同样是 @SpringBootTest 且连的是 .env 那套，照样要停住两条 @Scheduled。
         MessageWriterLiveTest.class,
         UsageStatsConstraintTest.class,
-        PersonaSchemaConstraintTest.class);
+        PersonaSchemaConstraintTest.class,
+        // Task 11 的门控端到端：同样带那条 spring.mongodb.uri 覆盖（一次性库 cue_probe_t11），
+        // 上下文连的还是 .env 那套 Mongo——三条 @Scheduled 一起停在这里也是它的要求，不是偏好。
+        PersonaConfirmLiveTest.class);
 
     private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{([^:}]+)");
 

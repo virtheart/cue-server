@@ -241,7 +241,7 @@ public class ConfirmService {
      * 恢复任务不存在。它<b>不会</b>永久卡住，但兜它的不是"用户再点一次"——那种残留里 Mongo 写与
      * {@code message.updated} 都已经发出去了，端上那张卡已经变成"已同意"，不会再有第二次点。
      * 真正兜它的是 {@code ConfirmReaper}：到 {@code expires_at} 时把这条仍 PENDING 的账本与那张卡
-     * 一起置 {@code EXPIRED}（{@link #expireStale}），最坏多挂 30 分钟。
+     * 一起置 {@code EXPIRED}（逐行走 {@link #expireRow}，不是整会话那一条 {@link #expireStale}），最坏多挂 30 分钟。
      * 反过来说，派发补充 §2 那个"账本终态而恢复永不发生"的残留方向被这一层消掉了。
      *
      * <p><b>这个事务的成本要说清</b>：套在里面的除了那条 {@code pending_confirm} 的 UPDATE，
